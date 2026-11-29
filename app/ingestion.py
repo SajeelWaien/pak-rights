@@ -441,61 +441,62 @@ def _extract_pdf_pages(pdf_path: Path) -> tuple[list[str], dict[str, int]]:
             pages.append(extracted)
 
     if sparse_page_count and LLAMA_PARSE_API_KEY:
-        try:
-            headers = {"Authorization": f"Bearer {LLAMA_PARSE_API_KEY}"}
-            configuration = json.dumps({
-                "tier": "agentic",
-                "version": "latest",
-            })
+        pass
+        # try:
+        #     headers = {"Authorization": f"Bearer {LLAMA_PARSE_API_KEY}"}
+        #     configuration = json.dumps({
+        #         "tier": "agentic",
+        #         "version": "latest",
+        #     })
 
-            with httpx.Client(timeout=120.0) as client:
-                with pdf_path.open("rb") as pdf_file:
-                    upload = client.post(
-                        "https://api.cloud.llamaindex.ai/api/v2/parse/upload",
-                        headers=headers,
-                        files={"file": (pdf_path.name, pdf_file, "application/pdf")},
-                        data={"configuration": configuration},
-                    )
-                upload.raise_for_status()
-                job_id = upload.json()["id"]
+        #     with httpx.Client(timeout=120.0) as client:
+        #         with pdf_path.open("rb") as pdf_file:
+        #             upload = client.post(
+        #                 "https://api.cloud.llamaindex.ai/api/v2/parse/upload",
+        #                 headers=headers,
+        #                 files={"file": (pdf_path.name, pdf_file, "application/pdf")},
+        #                 data={"configuration": configuration},
+        #             )
+        #         upload.raise_for_status()
+        #         job_id = upload.json()["id"]
 
-                for _ in range(180):
-                    status_response = client.get(
-                        f"https://api.cloud.llamaindex.ai/api/v2/parse/{job_id}",
-                        headers=headers,
-                        params={"expand": "text"},
-                        timeout=120.0,
-                    )
-                    status_response.raise_for_status()
-                    result = status_response.json()
-                    status = result["job"]["status"]
-                    if status == "COMPLETED":
-                        parsed = result.get("text")
-                        if parsed:
-                            for parsed_page in parsed["pages"]:
-                                page_number = parsed_page["page_number"]
-                                parsed_text = parsed_page.get("text", "").strip()
-                                page_index = page_number - 1
-                                if parsed_text and 0 <= page_index < len(pages):
-                                    pages[page_index] = parsed_text
-                                    llamaparse_page_count += 1
-                        break
-                    if status in ("FAILED", "CANCELLED"):
-                        raise RuntimeError(
-                            result["job"].get("error_message")
-                            or f"LlamaParse job ended with status {status}"
-                        )
-                    time.sleep(2)
-                else:
-                    raise TimeoutError(
-                        f"LlamaParse job {job_id} exceeded 6 minutes"
-                    )
-        except Exception as error:
-            print(
-                f"LlamaParse checkpoint: parsing failed for {pdf_path.name}: "
-                f"{error}",
-                flush=True,
-            )
+        #         for _ in range(180):
+        #             status_response = client.get(
+        #                 f"https://api.cloud.llamaindex.ai/api/v2/parse/{job_id}",
+        #                 headers=headers,
+        #                 params={"expand": "text"},
+        #                 timeout=120.0,
+        #             )
+        #             status_response.raise_for_status()
+        #             result = status_response.json()
+        #             status = result["job"]["status"]
+        #             if status == "COMPLETED":
+        #                 parsed = result.get("text")
+        #                 if parsed:
+        #                     for parsed_page in parsed["pages"]:
+        #                         page_number = parsed_page["page_number"]
+        #                         parsed_text = parsed_page.get("text", "").strip()
+        #                         page_index = page_number - 1
+        #                         if parsed_text and 0 <= page_index < len(pages):
+        #                             pages[page_index] = parsed_text
+        #                             llamaparse_page_count += 1
+        #                 break
+        #             if status in ("FAILED", "CANCELLED"):
+        #                 raise RuntimeError(
+        #                     result["job"].get("error_message")
+        #                     or f"LlamaParse job ended with status {status}"
+        #                 )
+        #             time.sleep(2)
+        #         else:
+        #             raise TimeoutError(
+        #                 f"LlamaParse job {job_id} exceeded 6 minutes"
+        #             )
+        # except Exception as error:
+        #     print(
+        #         f"LlamaParse checkpoint: parsing failed for {pdf_path.name}: "
+        #         f"{error}",
+        #         flush=True,
+        #     )
     elif sparse_page_count:
         print(
             f"LlamaParse checkpoint: no API key configured; "
