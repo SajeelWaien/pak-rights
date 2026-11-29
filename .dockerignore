@@ -5,6 +5,7 @@ __pycache__/
 .env
 .git
 .gitignore
+data/
 .DS_Store
 .idea
 .vscode

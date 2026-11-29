@@ -24,8 +24,9 @@ COPY . .
 # Ensure the storage directory exists (for the vector index)
 RUN mkdir -p storage/vector_index
 
-# Declare a volume so the vector store can be persisted on the host
-VOLUME ["/app/storage"]
+# Corpus and vector index are supplied/persisted outside the image.
+ENV PAK_RIGHTS_DATA_DIR=/app/data
+VOLUME ["/app/data", "/app/storage"]
 
 # Expose the port that uvicorn will run on
 EXPOSE 8000

@@ -4,6 +4,10 @@ import re
 import shutil
 import tempfile
 import uuid
+import csv
+import json
+import time
+import httpx
 
 from pathlib import Path
 
@@ -21,13 +25,15 @@ from llama_index.core.node_parser import (
 from llama_index.core.schema import TextNode
 
 from app.config import get_embedding_model
+from app.config import LLAMA_PARSE_API_KEY
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = PROJECT_ROOT / "data"
+DATA_DIR = Path(os.getenv("PAK_RIGHTS_DATA_DIR", str(PROJECT_ROOT / "data")))
 STORAGE_DIR = PROJECT_ROOT / "storage" / "vector_index"
 
 SEMANTIC_SPLIT_MIN_TOKENS = 400
 MAX_FALLBACK_CHUNK_TOKENS = 850
+OCR_MIN_PAGE_CHARS = 100
 
 PART_RE = re.compile(
     r"^PART\s+([A-Z0-9IVXLCDM]+)\.?\s*(.*)$"
@@ -47,6 +53,90 @@ PROVISION_RE = re.compile(
     r"(?P<number>\d{1,3}(?:\s*[-–]?\s*[A-Za-z]{1,2})?)"
     r"\s*\.\s*(?P<title>.*)$"
 )
+
+
+def _normalize_for_match(value: str) -> str:
+    value = re.sub(r"\.(pdf|PDF)$", "", value or "", flags=re.IGNORECASE)
+    value = re.sub(r"\[[^\]]+\]\s*$", "", value)
+    value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", value).strip().upper()
+
+
+def _load_province_manifest_metadata() -> dict[str, dict[str, str]]:
+    metadata_by_key: dict[str, dict[str, str]] = {}
+    provinces_dir = DATA_DIR / "Provinces"
+
+    if not provinces_dir.exists():
+        return metadata_by_key
+
+    for province_dir in provinces_dir.iterdir():
+        if not province_dir.is_dir():
+            continue
+        manifest_path = province_dir / "_manifest.csv"
+        if not manifest_path.exists():
+            continue
+
+        with manifest_path.open("r", encoding="utf-8-sig", newline="") as manifest:
+            for row in csv.DictReader(manifest):
+                title = row.get("Title") or ""
+                cache_name = row.get("CacheName") or ""
+                metadata = {
+                    "province": province_dir.name,
+                    "jurisdiction": province_dir.name,
+                    "department": (
+                        row.get("Departments")
+                        or row.get("Department")
+                        or row.get("Categories")
+                        or ""
+                    ).strip(),
+                    "law_type": (
+                        row.get("TypeName")
+                        or row.get("Types")
+                        or ""
+                    ).strip(),
+                    "publication_date": (row.get("Date") or "").strip(),
+                    "language": (row.get("Language") or "").strip(),
+                    "manifest_status": (row.get("Status") or "").strip(),
+                    "manifest_title": title.strip(),
+                }
+
+                for key in (title, cache_name):
+                    normalized = _normalize_for_match(Path(key).stem)
+                    if normalized:
+                        metadata_by_key.setdefault(normalized, metadata)
+
+    return metadata_by_key
+
+
+_PROVINCE_MANIFEST_METADATA = _load_province_manifest_metadata()
+
+
+def _get_pdf_metadata(pdf_path: Path) -> dict[str, str]:
+    normalized_name = _normalize_for_match(pdf_path.stem)
+    manifest_metadata = _PROVINCE_MANIFEST_METADATA.get(normalized_name, {})
+
+    try:
+        relative_parts = pdf_path.relative_to(DATA_DIR).parts
+    except ValueError:
+        relative_parts = pdf_path.parts
+
+    province = manifest_metadata.get("province", "")
+    if not province:
+        try:
+            province_index = list(relative_parts).index("Provinces")
+            province = relative_parts[province_index + 1]
+        except (ValueError, IndexError):
+            province = ""
+
+    return {
+        "province": province,
+        "jurisdiction": manifest_metadata.get("jurisdiction", province),
+        "department": manifest_metadata.get("department", ""),
+        "law_type": manifest_metadata.get("law_type", ""),
+        "publication_date": manifest_metadata.get("publication_date", ""),
+        "language": manifest_metadata.get("language", ""),
+        "manifest_status": manifest_metadata.get("manifest_status", ""),
+    }
 
 
 def _normalize_line(line: str) -> str:
@@ -136,6 +226,7 @@ def _context_prefix(
 
 def _parse_pdf_pages(pdf_path: Path, pages: list[str]) -> list[Document]:
     start_page, start_line = _find_body_start(pages)
+    pdf_metadata = _get_pdf_metadata(pdf_path)
     provision_type = (
         "article"
         if "constitution" in pdf_path.stem.lower()
@@ -196,6 +287,13 @@ def _parse_pdf_pages(pdf_path: Path, pages: list[str]) -> list[Document]:
                 "document_type": (
                     "act" if pdf_path.parent == DATA_DIR else pdf_path.parent.name
                 ),
+                "province": pdf_metadata["province"],
+                "jurisdiction": pdf_metadata["jurisdiction"],
+                "department": pdf_metadata["department"],
+                "law_type": pdf_metadata["law_type"],
+                "publication_date": pdf_metadata["publication_date"],
+                "language": pdf_metadata["language"],
+                "manifest_status": pdf_metadata["manifest_status"],
                 "provision_type": current["type"],
                 "provision_number": current["number"],
                 "provision_id": provision_id,
@@ -330,9 +428,97 @@ def _parse_pdf_pages(pdf_path: Path, pages: list[str]) -> list[Document]:
     return documents
 
 
+def _extract_pdf_pages(pdf_path: Path) -> tuple[list[str], dict[str, int]]:
+    pages = []
+    llamaparse_page_count = 0
+    sparse_page_count = 0
+
+    with pymupdf.open(pdf_path) as pdf:
+        for page in pdf:
+            extracted = page.get_text("text").strip()
+            if len(extracted) < OCR_MIN_PAGE_CHARS:
+                sparse_page_count += 1
+            pages.append(extracted)
+
+    if sparse_page_count and LLAMA_PARSE_API_KEY:
+        try:
+            headers = {"Authorization": f"Bearer {LLAMA_PARSE_API_KEY}"}
+            configuration = json.dumps({
+                "tier": "agentic",
+                "version": "latest",
+            })
+
+            with httpx.Client(timeout=120.0) as client:
+                with pdf_path.open("rb") as pdf_file:
+                    upload = client.post(
+                        "https://api.cloud.llamaindex.ai/api/v2/parse/upload",
+                        headers=headers,
+                        files={"file": (pdf_path.name, pdf_file, "application/pdf")},
+                        data={"configuration": configuration},
+                    )
+                upload.raise_for_status()
+                job_id = upload.json()["id"]
+
+                for _ in range(180):
+                    status_response = client.get(
+                        f"https://api.cloud.llamaindex.ai/api/v2/parse/{job_id}",
+                        headers=headers,
+                        params={"expand": "text"},
+                        timeout=120.0,
+                    )
+                    status_response.raise_for_status()
+                    result = status_response.json()
+                    status = result["job"]["status"]
+                    if status == "COMPLETED":
+                        parsed = result.get("text")
+                        if parsed:
+                            for parsed_page in parsed["pages"]:
+                                page_number = parsed_page["page_number"]
+                                parsed_text = parsed_page.get("text", "").strip()
+                                page_index = page_number - 1
+                                if parsed_text and 0 <= page_index < len(pages):
+                                    pages[page_index] = parsed_text
+                                    llamaparse_page_count += 1
+                        break
+                    if status in ("FAILED", "CANCELLED"):
+                        raise RuntimeError(
+                            result["job"].get("error_message")
+                            or f"LlamaParse job ended with status {status}"
+                        )
+                    time.sleep(2)
+                else:
+                    raise TimeoutError(
+                        f"LlamaParse job {job_id} exceeded 6 minutes"
+                    )
+        except Exception as error:
+            print(
+                f"LlamaParse checkpoint: parsing failed for {pdf_path.name}: "
+                f"{error}",
+                flush=True,
+            )
+    elif sparse_page_count:
+        print(
+            f"LlamaParse checkpoint: no API key configured; "
+            f"skipping OCR for {pdf_path.name}",
+            flush=True,
+        )
+
+    return pages, {
+        "sparse_pages": sparse_page_count,
+        "ocr_pages": llamaparse_page_count,
+    }
+
+
 def load_pdfs() -> list[Document]:
     documents = []
+    if not DATA_DIR.is_dir():
+        raise FileNotFoundError(
+            f"Corpus directory does not exist: {DATA_DIR}. "
+            "Mount the law corpus there or set PAK_RIGHTS_DATA_DIR."
+        )
     pdf_paths = sorted(DATA_DIR.rglob("*.pdf"))
+    zero_provision_files = 0
+    scanned_page_count = 0
     print(
         f"PDF discovery complete: found {len(pdf_paths)} PDF(s) under {DATA_DIR}",
         flush=True,
@@ -343,13 +529,27 @@ def load_pdfs() -> list[Document]:
             f"PDF [{pdf_index}/{len(pdf_paths)}] starting extraction: {pdf_path.name}",
             flush=True,
         )
-        with pymupdf.open(pdf_path) as pdf:
-            pages = [page.get_text("text") for page in pdf]
+        pages, extraction_stats = _extract_pdf_pages(pdf_path)
+        scanned_page_count += extraction_stats["ocr_pages"]
+        if extraction_stats["ocr_pages"]:
             print(
-                f"PDF [{pdf_index}/{len(pdf_paths)}] extracted {len(pages)} page(s): {pdf_path.name}",
+                f"PDF [{pdf_index}/{len(pdf_paths)}] LlamaParse recovered "
+                f"{extraction_stats['ocr_pages']} page(s): {pdf_path.name}",
                 flush=True,
             )
+        print(
+            f"PDF [{pdf_index}/{len(pdf_paths)}] extracted {len(pages)} page(s): {pdf_path.name}",
+            flush=True,
+        )
         parsed_documents = _parse_pdf_pages(pdf_path, pages)
+        if not parsed_documents:
+            zero_provision_files += 1
+            print(
+                f"PDF validation warning: no provisions parsed "
+                f"(sparse_pages={extraction_stats['sparse_pages']}): "
+                f"{pdf_path}",
+                flush=True,
+            )
         documents.extend(parsed_documents)
         print(
             f"PDF [{pdf_index}/{len(pdf_paths)}] parsed {len(parsed_documents)} "
@@ -360,6 +560,11 @@ def load_pdfs() -> list[Document]:
     print(
         f"PDF parsing checkpoint: extracted {len(documents)} legal provision(s) "
         f"from {len(pdf_paths)} PDF(s)",
+        flush=True,
+    )
+    print(
+        f"PDF validation summary: LlamaParse_pages={scanned_page_count} "
+        f"files_without_provisions={zero_provision_files}",
         flush=True,
     )
     return documents

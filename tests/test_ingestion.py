@@ -3,8 +3,10 @@ import unittest
 
 from app.ingestion import (
     _context_prefix,
+    _get_pdf_metadata,
     _node_id,
     _normalize_line,
+    _normalize_for_match,
     _parse_pdf_pages,
     _parse_provision_heading,
 )
@@ -84,6 +86,27 @@ class IngestionTest(unittest.TestCase):
         second = _node_id("same-provision", 3)
         self.assertEqual(first, second)
         self.assertEqual(len(first), 64)
+
+    def test_manifest_matching_normalizes_pdf_names(self):
+        self.assertEqual(
+            _normalize_for_match("The Balochistan Arts Council Act [2].pdf"),
+            "THE BALOCHISTAN ARTS COUNCIL ACT"
+        )
+
+    def test_province_metadata_is_added_to_parsed_documents(self):
+        pages = [
+            "Preamble.\n1. Short title.",
+        ]
+        documents = _parse_pdf_pages(
+            Path("data/Provinces/Khyber Pakhtunkhwa/Test Act.pdf"),
+            pages
+        )
+        self.assertTrue(documents)
+        self.assertEqual(documents[0].metadata["province"], "Khyber Pakhtunkhwa")
+        self.assertEqual(
+            documents[0].metadata["jurisdiction"],
+            "Khyber Pakhtunkhwa"
+        )
 
 
 if __name__ == "__main__":
