@@ -3,7 +3,6 @@ import logging
 import os
 
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -13,13 +12,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.memory import get_memory
-from app.rag import ask, ask_stream, initialize_index
+from app.rag import ask, ask_stream, initialize_index, is_index_ready
 from app.whatsapp_wh import router as whatsapp_router
 
 
 logger = logging.getLogger(__name__)
-
-INDEX_DIR = Path("./storage/vector_index")
 
 ChatModel = Literal[
     "paranine/gpt-oss-120b(high)",
@@ -83,7 +80,7 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
-    index_ready = INDEX_DIR.exists()
+    index_ready = is_index_ready()
     return {
         "status": "ok" if index_ready else "degraded",
         "index_ready": index_ready
@@ -93,10 +90,10 @@ def health():
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest):
 
-    if not INDEX_DIR.exists():
+    if not is_index_ready():
         raise HTTPException(
             status_code=503,
-            detail="Vector index not found. Run ingestion first."
+            detail="Qdrant vector index is not ready."
         )
 
     try:
@@ -119,10 +116,10 @@ def chat(request: ChatRequest):
 @app.post("/chat/stream")
 def chat_stream(request: ChatRequest):
 
-    if not INDEX_DIR.exists():
+    if not is_index_ready():
         raise HTTPException(
             status_code=503,
-            detail="Vector index not found. Run ingestion first."
+            detail="Qdrant vector index is not ready."
         )
 
     # Reuse existing ID or generate one for a new conversation

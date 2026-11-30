@@ -1,12 +1,8 @@
-from asyncio.log import logger
-import time
+import logging
 from pathlib import Path
 
-from llama_index.core import (
-    Settings,
-    StorageContext,
-    load_index_from_storage,
-)
+from llama_index.core import Settings
+from qdrant_client.http.exceptions import ApiException, ResponseHandlingException
 
 from app.memory import get_memory
 from llama_index.core.prompts import PromptTemplate
@@ -15,9 +11,15 @@ from app.config import (
     get_embedding_model,
     get_llm
 )
+from app.vector_store import (
+    QDRANT_COLLECTION,
+    create_qdrant_client,
+    load_qdrant_index,
+)
 
 
-STORAGE_DIR = Path("./storage/vector_index")
+logger = logging.getLogger(__name__)
+STORAGE_DIR = Path(__file__).resolve().parents[1] / "storage" / "vector_index"
 _INDEX = None
 
 CHAT_SYSTEM_PROMPT = """
@@ -84,40 +86,42 @@ def initialize_index():
         return _INDEX
 
     Settings.embed_model = get_embedding_model()
-    docstore_path = STORAGE_DIR / "docstore.json"
-
-    if docstore_path.exists():
-        index_size = sum(
-            path.stat().st_size
-            for path in STORAGE_DIR.iterdir()
-            if path.is_file()
+    client = create_qdrant_client()
+    index = load_qdrant_index(Settings.embed_model, client=client)
+    if index is None and (STORAGE_DIR / "docstore.json").exists():
+        raise RuntimeError(
+            "A legacy JSON vector index exists but Qdrant has no collection. "
+            "Run `python -m app.migrate_vector_index` before starting the API."
         )
+    if index is None:
         print(
-            f"Loading persisted vector index "
-            f"({index_size / (1024 * 1024):.1f} MiB)",
-            flush=True,
-        )
-        started_at = time.perf_counter()
-        storage_context = StorageContext.from_defaults(
-            persist_dir=str(STORAGE_DIR)
-        )
-        index = load_index_from_storage(storage_context)
-        print(
-            f"Persisted vector index loaded in "
-            f"{time.perf_counter() - started_at:.1f} seconds",
-            flush=True,
-        )
-    else:
-        print(
-            "Persisted vector index not found; building it from source documents",
+            "Qdrant collection not found; building it from source documents",
             flush=True,
         )
         from app.ingestion import ingest_documents
 
         index = ingest_documents()
+    else:
+        print(
+            f"Connected to Qdrant collection {QDRANT_COLLECTION!r}",
+            flush=True,
+        )
 
     _INDEX = index
     return _INDEX
+
+
+def is_index_ready() -> bool:
+    if _INDEX is None:
+        return False
+    client = create_qdrant_client()
+    try:
+        if not client.collection_exists(QDRANT_COLLECTION):
+            return False
+        return client.get_collection(QDRANT_COLLECTION).points_count > 0
+    except (ApiException, ResponseHandlingException):
+        logger.exception("Qdrant readiness check failed")
+        return False
 
 
 def create_query_engine(model_name, streaming=False):

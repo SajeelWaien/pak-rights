@@ -6,6 +6,7 @@ __pycache__/
 .git
 .gitignore
 data/
+storage/
 .DS_Store
 .idea
 .vscode

@@ -3,8 +3,6 @@ import hashlib
 import os
 import re
 import sys
-import shutil
-import tempfile
 import uuid
 import csv
 import json
@@ -26,15 +24,26 @@ from llama_index.core import (
     StorageContext,
     VectorStoreIndex
 )
-from llama_index.core import load_index_from_storage
 from llama_index.core.node_parser import (
     SemanticSplitterNodeParser,
     SentenceSplitter
 )
 from llama_index.core.schema import TextNode
+from qdrant_client import QdrantClient
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 
 from app.config import get_embedding_model
 from app.config import LLAMA_PARSE_API_KEY
+from app.vector_store import (
+    QDRANT_COLLECTION,
+    active_collection_name,
+    create_qdrant_client,
+    create_qdrant_vector_store,
+    delete_active_qdrant_collection,
+    load_qdrant_index,
+    prepare_node_for_qdrant,
+    promote_qdrant_collection,
+)
 
 DATA_DIR = Path(os.getenv("PAK_RIGHTS_DATA_DIR", str(PROJECT_ROOT / "data")))
 STORAGE_DIR = PROJECT_ROOT / "storage" / "vector_index"
@@ -664,7 +673,7 @@ def _all_pdf_paths() -> list[Path]:
             f"PDF path normalization checkpoint: shortened {renamed_count} path(s)",
             flush=True,
         )
-    return _validate_pdf_paths(DATA_DIR.rglob("*.pdf"))
+    return _validate_pdf_paths(list(DATA_DIR.rglob("*.pdf")))
 
 
 def load_pdfs(pdf_paths: Sequence[str | Path] | None = None) -> list[Document]:
@@ -808,71 +817,47 @@ def _file_fingerprint(pdf_path: Path) -> str:
     return digest.hexdigest()
 
 
-def _load_source_fingerprints(
-    index: VectorStoreIndex
-) -> dict[str, str | None]:
-    manifest_path = STORAGE_DIR / INGESTION_MANIFEST_NAME
-    if manifest_path.exists():
-        with manifest_path.open("r", encoding="utf-8") as manifest_file:
-            manifest = json.load(manifest_file)
-        sources = manifest.get("sources")
-        if not isinstance(sources, dict):
-            raise ValueError(
-                f"Invalid ingestion manifest: expected a sources map in {manifest_path}"
-            )
-        if any(
-            not isinstance(source_path, str)
-            or fingerprint is not None
-            and not isinstance(fingerprint, str)
-            for source_path, fingerprint in sources.items()
-        ):
-            raise ValueError(f"Invalid source entry in ingestion manifest: {manifest_path}")
-        source_fingerprints = dict(sources)
-    else:
-        source_fingerprints = {}
-
-    for node in index.docstore.docs.values():
-        source_path = node.metadata.get("source_path")
-        if source_path:
-            source_fingerprints.setdefault(source_path, None)
-    return source_fingerprints
+def _source_manifest_path() -> Path:
+    return STORAGE_DIR.parent / INGESTION_MANIFEST_NAME
 
 
-def _node_ids_for_sources(
-    index: VectorStoreIndex,
-    source_paths: set[str],
-) -> list[str]:
-    return [
-        node_id
-        for node_id, node in index.docstore.docs.items()
-        if node.metadata.get("source_path") in source_paths
-    ]
+def _load_source_fingerprints() -> dict[str, str | None]:
+    manifest_path = _source_manifest_path()
+    if not manifest_path.exists():
+        manifest_path = STORAGE_DIR / INGESTION_MANIFEST_NAME
+    if not manifest_path.exists():
+        return {}
+
+    with manifest_path.open("r", encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    if not isinstance(manifest, dict) or not isinstance(
+        manifest.get("sources"),
+        dict,
+    ):
+        raise ValueError(
+            f"Invalid ingestion manifest: expected a sources map in {manifest_path}"
+        )
+    sources = manifest["sources"]
+    if any(
+        not isinstance(source_path, str)
+        or fingerprint is not None
+        and not isinstance(fingerprint, str)
+        for source_path, fingerprint in sources.items()
+    ):
+        raise ValueError(f"Invalid source entry in ingestion manifest: {manifest_path}")
+    return dict(sources)
 
 
-def _persist_index(
-    index: VectorStoreIndex,
+def _persist_source_fingerprints(
     source_fingerprints: dict[str, str | None],
 ) -> None:
-    STORAGE_DIR.parent.mkdir(parents=True, exist_ok=True)
-    print(
-        f"Persistence checkpoint: creating temporary index at {STORAGE_DIR.parent}",
-        flush=True,
+    manifest_path = _source_manifest_path()
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = manifest_path.with_name(
+        f".{manifest_path.name}.{uuid.uuid4().hex}.tmp"
     )
-    temporary_dir = Path(tempfile.mkdtemp(
-        prefix=f".{STORAGE_DIR.name}.new-",
-        dir=STORAGE_DIR.parent
-    ))
-    print(
-        f"Persistence checkpoint: temporary directory ready: {temporary_dir}",
-        flush=True,
-    )
-    backup_dir = None
-
     try:
-        print("Persistence checkpoint: writing index files", flush=True)
-        index.storage_context.persist(persist_dir=str(temporary_dir))
-        manifest_path = temporary_dir / INGESTION_MANIFEST_NAME
-        with manifest_path.open("w", encoding="utf-8") as manifest_file:
+        with temporary_path.open("w", encoding="utf-8") as manifest_file:
             json.dump(
                 {
                     "version": 1,
@@ -883,58 +868,37 @@ def _persist_index(
                 indent=2,
                 sort_keys=True,
             )
-        print("Persistence checkpoint: temporary index write complete", flush=True)
-        if STORAGE_DIR.exists():
-            backup_dir = STORAGE_DIR.with_name(
-                f"{STORAGE_DIR.name}.backup-{uuid.uuid4().hex}"
-            )
-            print(
-                f"Persistence checkpoint: backing up existing index to {backup_dir}",
-                flush=True,
-            )
-            os.replace(STORAGE_DIR, backup_dir)
-
-        try:
-            os.replace(temporary_dir, STORAGE_DIR)
-            print(
-                f"Persistence checkpoint: new index installed at {STORAGE_DIR}",
-                flush=True,
-            )
-        except OSError:
-            if backup_dir and backup_dir.exists():
-                os.replace(backup_dir, STORAGE_DIR)
-                print(
-                    "Persistence checkpoint: restored existing index after install failure",
-                    flush=True,
-                )
-            raise
-
-        if backup_dir:
-            shutil.rmtree(backup_dir)
-            print("Persistence checkpoint: removed old index backup", flush=True)
+        os.replace(temporary_path, manifest_path)
     finally:
-        if temporary_dir.exists():
-            shutil.rmtree(temporary_dir)
-            print("Persistence checkpoint: cleaned temporary directory", flush=True)
+        if temporary_path.exists():
+            temporary_path.unlink()
 
 
 def _load_existing_index(
     embed_model=None,
+    *,
+    client: QdrantClient | None = None,
 ) -> VectorStoreIndex | None:
-    if not STORAGE_DIR.exists():
-        return None
-    if not (STORAGE_DIR / "docstore.json").exists():
-        raise FileNotFoundError(
-            f"Index directory exists but is incomplete: {STORAGE_DIR}"
-        )
+    return load_qdrant_index(embed_model=embed_model, client=client)
 
-    storage_context = StorageContext.from_defaults(
-        persist_dir=str(STORAGE_DIR)
-    )
-    return load_index_from_storage(
-        storage_context,
-        embed_model=embed_model,
-    )
+
+def _delete_source_vectors(
+    client: QdrantClient,
+    source_paths: set[str],
+) -> None:
+    for source_path in source_paths:
+        client.delete(
+            collection_name=QDRANT_COLLECTION,
+            points_selector=Filter(
+                must=[
+                    FieldCondition(
+                        key="source_path",
+                        match=MatchValue(value=source_path),
+                    )
+                ]
+            ),
+            wait=True,
+        )
 
 
 def ingest_documents(
@@ -959,15 +923,12 @@ def ingest_documents(
     if not paths:
         raise ValueError("No PDF files were provided for ingestion.")
 
-    if (
-        not rebuild
-        and (
-            not STORAGE_DIR.exists()
-            or not (STORAGE_DIR / "docstore.json").exists()
-        )
-    ):
+    client = create_qdrant_client()
+    collection_exists = client.collection_exists(QDRANT_COLLECTION)
+    if not rebuild and not collection_exists:
         raise FileNotFoundError(
-            "No existing vector index was found. Run --full-rebuild first."
+            "No Qdrant collection was found. Run the legacy migration or "
+            "--full-rebuild first."
         )
 
     print("Ingestion checkpoint: loading embedding model", flush=True)
@@ -976,21 +937,24 @@ def ingest_documents(
     print("Ingestion checkpoint: embedding model ready", flush=True)
 
     existing_index = (
-        None if rebuild else _load_existing_index(embed_model=embed_model)
+        None
+        if rebuild
+        else _load_existing_index(embed_model=embed_model, client=client)
     )
+    if not rebuild and existing_index is None:
+        raise RuntimeError(
+            f"Qdrant collection {QDRANT_COLLECTION!r} exists but could not "
+            "be loaded as a vector index."
+        )
 
-    source_fingerprints = (
-        _load_source_fingerprints(existing_index)
-        if existing_index is not None
-        else {}
-    )
+    source_fingerprints = {} if rebuild else _load_source_fingerprints()
     requested_fingerprints = {
         _source_path(pdf_path): _file_fingerprint(pdf_path)
         for pdf_path in paths
     }
 
     paths_to_process = paths
-    if existing_index is not None:
+    if not rebuild:
         paths_to_process = [
             pdf_path
             for pdf_path in paths
@@ -1033,16 +997,43 @@ def ingest_documents(
         f"for {len(nodes)} chunk(s)",
         flush=True,
     )
-    if rebuild or existing_index is None:
-        index = VectorStoreIndex(nodes, show_progress=True)
+    for node in nodes:
+        prepare_node_for_qdrant(node)
+
+    if rebuild:
+        staging_collection = f"{QDRANT_COLLECTION}__rebuild_{uuid.uuid4().hex}"
+        vector_store = create_qdrant_vector_store(
+            client,
+            collection_name=staging_collection,
+        )
+        storage_context = StorageContext.from_defaults(
+            vector_store=vector_store
+        )
+        try:
+            VectorStoreIndex(
+                nodes,
+                storage_context=storage_context,
+                show_progress=True,
+            )
+            promote_qdrant_collection(client, staging_collection)
+        except Exception:
+            if (
+                active_collection_name(client) != staging_collection
+                and client.collection_exists(staging_collection)
+            ):
+                client.delete_collection(staging_collection)
+            raise
+        index = load_qdrant_index(embed_model=embed_model, client=client)
+        if index is None:
+            raise RuntimeError("Qdrant collection promotion completed without an active index.")
         source_fingerprints = requested_fingerprints
     else:
-        old_node_ids = _node_ids_for_sources(
-            existing_index,
-            processed_source_paths,
-        )
-        if old_node_ids:
-            existing_index.delete_nodes(old_node_ids, delete_from_docstore=True)
+        if existing_index is None:
+            raise RuntimeError(
+                f"Qdrant collection {QDRANT_COLLECTION!r} exists but could not "
+                "be loaded as a vector index."
+            )
+        _delete_source_vectors(client, processed_source_paths)
         existing_index.insert_nodes(nodes, show_progress=True)
         index = existing_index
         source_fingerprints.update({
@@ -1051,7 +1042,7 @@ def ingest_documents(
         })
 
     print("Ingestion checkpoint: vector index construction complete", flush=True)
-    _persist_index(index, source_fingerprints)
+    _persist_source_fingerprints(source_fingerprints)
 
     semantic_count = sum(
         node.metadata.get("chunking_strategy") == "semantic"
@@ -1071,20 +1062,31 @@ def ingest_documents(
 
 
 def reset_index() -> None:
-    if STORAGE_DIR.exists():
-        shutil.rmtree(STORAGE_DIR)
-        print(f"Vector index reset: removed {STORAGE_DIR}", flush=True)
+    client = create_qdrant_client()
+    if client.collection_exists(QDRANT_COLLECTION):
+        delete_active_qdrant_collection(client)
+        print(
+            f"Qdrant index reset: removed collection {QDRANT_COLLECTION}",
+            flush=True,
+        )
     else:
-        print(f"Vector index reset: no saved index at {STORAGE_DIR}", flush=True)
+        print(
+            f"Qdrant index reset: no collection named {QDRANT_COLLECTION}",
+            flush=True,
+        )
+    manifest_path = _source_manifest_path()
+    if manifest_path.exists():
+        manifest_path.unlink()
     print(
-        "Source PDFs were left untouched. Restart the API to rebuild the index.",
+        "Legacy JSON index and source PDFs were left untouched. "
+        "Run --full-rebuild to repopulate Qdrant before starting the API.",
         flush=True,
     )
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Incrementally update, rebuild, or reset the legal vector index."
+        description="Incrementally update, rebuild, or reset the Qdrant vector index."
     )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
@@ -1102,7 +1104,7 @@ def main(argv: list[str] | None = None) -> None:
     modes.add_argument(
         "--reset",
         action="store_true",
-        help="Remove only the saved vector index; the next API startup rebuilds it.",
+        help="Remove the active Qdrant collection; keep the legacy JSON index.",
     )
     args = parser.parse_args(argv)
 

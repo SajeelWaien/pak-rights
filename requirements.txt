@@ -1,6 +1,9 @@
 llama-index-core
 llama-index-llms-openai-like
 llama-index-embeddings-openai-like
+llama-index-vector-stores-qdrant
+qdrant-client
+ijson
 pymupdf
 httpx
 fastapi

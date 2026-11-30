@@ -1,20 +1,28 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llama_index.core import (
-    MockEmbedding,
-    Settings,
-    StorageContext,
-    VectorStoreIndex,
-    load_index_from_storage,
-)
 from llama_index.core.schema import Document, TextNode
 
 from app import ingestion
+
+
+class FakeClient:
+    def __init__(self, collection_exists=True):
+        self.has_collection = collection_exists
+        self.deleted_collections = []
+
+    def collection_exists(self, collection_name):
+        return self.has_collection
+
+    def get_aliases(self):
+        return SimpleNamespace(aliases=[])
+
+    def delete_collection(self, collection_name):
+        self.deleted_collections.append(collection_name)
+        self.has_collection = False
 
 
 class FakeIndex:
@@ -22,13 +30,7 @@ class FakeIndex:
         self.docstore = SimpleNamespace(
             docs={node.id_: node for node in nodes}
         )
-        self.deleted_node_ids = []
         self.inserted_nodes = []
-
-    def delete_nodes(self, node_ids, delete_from_docstore=False):
-        self.deleted_node_ids.extend(node_ids)
-        for node_id in node_ids:
-            self.docstore.docs.pop(node_id, None)
 
     def insert_nodes(self, nodes, **kwargs):
         self.inserted_nodes.extend(nodes)
@@ -37,8 +39,9 @@ class FakeIndex:
 
 
 def fake_node(node_id, source_path):
-    return SimpleNamespace(
+    return TextNode(
         id_=node_id,
+        text="test legal text",
         metadata={"source_path": source_path},
     )
 
@@ -70,20 +73,32 @@ class IngestionCliTest(unittest.TestCase):
             ingestion.main(["--reset"])
             reset.assert_called_once_with()
 
-    def test_reset_removes_index_but_leaves_source_files(self):
+    def test_reset_removes_qdrant_collection_but_keeps_legacy_index_and_sources(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             index_dir = root / "storage" / "vector_index"
             index_dir.mkdir(parents=True)
             (index_dir / "docstore.json").touch()
+            manifest = index_dir.parent / "ingestion_manifest.json"
+            manifest.touch()
             source_pdf = root / "data" / "law.pdf"
             source_pdf.parent.mkdir()
             source_pdf.touch()
+            client = FakeClient()
 
-            with patch.object(ingestion, "STORAGE_DIR", index_dir):
+            with (
+                patch.object(ingestion, "STORAGE_DIR", index_dir),
+                patch.object(
+                    ingestion,
+                    "create_qdrant_client",
+                    return_value=client,
+                ),
+            ):
                 ingestion.reset_index()
 
-            self.assertFalse(index_dir.exists())
+            self.assertEqual(client.deleted_collections, [ingestion.QDRANT_COLLECTION])
+            self.assertTrue(index_dir.exists())
+            self.assertFalse(manifest.exists())
             self.assertTrue(source_pdf.exists())
 
     def test_incremental_ingestion_replaces_changed_and_adds_new_sources(self):
@@ -114,12 +129,23 @@ class IngestionCliTest(unittest.TestCase):
                 changed_source: "old-fingerprint",
                 other_source: "other-fingerprint",
             }
+            client = FakeClient()
+            source_delete = patch.object(
+                ingestion,
+                "_delete_source_vectors",
+            )
+            persist = patch.object(ingestion, "_persist_source_fingerprints")
 
             with (
                 patch.object(
                     ingestion,
                     "Settings",
                     SimpleNamespace(embed_model=None),
+                ),
+                patch.object(
+                    ingestion,
+                    "create_qdrant_client",
+                    return_value=client,
                 ),
                 patch.object(ingestion, "get_embedding_model", return_value=object()),
                 patch.object(ingestion, "_load_existing_index", return_value=index),
@@ -130,15 +156,19 @@ class IngestionCliTest(unittest.TestCase):
                 ),
                 patch.object(ingestion, "load_pdfs", return_value=documents),
                 patch.object(ingestion, "_build_nodes", return_value=new_nodes),
-                patch.object(ingestion, "_persist_index") as persist,
+                source_delete as source_delete_mock,
+                persist as persist_mock,
             ):
                 result = ingestion.ingest_documents([changed_pdf, new_pdf])
 
             self.assertIs(result, index)
-            self.assertEqual(index.deleted_node_ids, ["old-changed"])
+            source_delete_mock.assert_called_once_with(
+                client,
+                {changed_source, new_source},
+            )
             self.assertIn("unrelated", index.docstore.docs)
             self.assertEqual(index.inserted_nodes, new_nodes)
-            saved_fingerprints = persist.call_args.args[1]
+            saved_fingerprints = persist_mock.call_args.args[0]
             self.assertEqual(
                 saved_fingerprints[changed_source],
                 ingestion._file_fingerprint(changed_pdf),
@@ -165,12 +195,18 @@ class IngestionCliTest(unittest.TestCase):
             new_nodes = [
                 fake_node("parsed-node", parsed_source),
             ]
+            client = FakeClient()
 
             with (
                 patch.object(
                     ingestion,
                     "Settings",
                     SimpleNamespace(embed_model=None),
+                ),
+                patch.object(
+                    ingestion,
+                    "create_qdrant_client",
+                    return_value=client,
                 ),
                 patch.object(ingestion, "get_embedding_model", return_value=object()),
                 patch.object(ingestion, "_load_existing_index", return_value=index),
@@ -181,11 +217,18 @@ class IngestionCliTest(unittest.TestCase):
                 ),
                 patch.object(ingestion, "load_pdfs", return_value=documents),
                 patch.object(ingestion, "_build_nodes", return_value=new_nodes),
-                patch.object(ingestion, "_persist_index") as persist,
+                patch.object(
+                    ingestion,
+                    "_delete_source_vectors",
+                ),
+                patch.object(
+                    ingestion,
+                    "_persist_source_fingerprints",
+                ) as persist,
             ):
                 ingestion.ingest_documents([parsed_pdf, sparse_pdf])
 
-            saved_fingerprints = persist.call_args.args[1]
+            saved_fingerprints = persist.call_args.args[0]
             self.assertIn(parsed_source, saved_fingerprints)
             self.assertIn(sparse_source, saved_fingerprints)
 
@@ -198,12 +241,18 @@ class IngestionCliTest(unittest.TestCase):
             fingerprints = {
                 source_path: ingestion._file_fingerprint(pdf_path),
             }
+            client = FakeClient()
 
             with (
                 patch.object(
                     ingestion,
                     "Settings",
                     SimpleNamespace(embed_model=None),
+                ),
+                patch.object(
+                    ingestion,
+                    "create_qdrant_client",
+                    return_value=client,
                 ),
                 patch.object(ingestion, "get_embedding_model", return_value=object()),
                 patch.object(ingestion, "_load_existing_index", return_value=index),
@@ -213,7 +262,10 @@ class IngestionCliTest(unittest.TestCase):
                     return_value=fingerprints,
                 ),
                 patch.object(ingestion, "load_pdfs") as load_pdfs,
-                patch.object(ingestion, "_persist_index") as persist,
+                patch.object(
+                    ingestion,
+                    "_persist_source_fingerprints",
+                ) as persist,
             ):
                 result = ingestion.ingest_documents([pdf_path])
 
@@ -232,90 +284,20 @@ class IngestionCliTest(unittest.TestCase):
                     "STORAGE_DIR",
                     Path(temporary_directory) / "missing-index",
                 ),
+                patch.object(
+                    ingestion,
+                    "create_qdrant_client",
+                    return_value=FakeClient(collection_exists=False),
+                ),
                 patch.object(ingestion, "get_embedding_model") as get_embedding_model,
             ):
                 with self.assertRaisesRegex(
                     FileNotFoundError,
-                    "Run --full-rebuild first",
+                    "Run the legacy migration or --full-rebuild first",
                 ):
                     ingestion.ingest_documents([pdf_path])
 
             get_embedding_model.assert_not_called()
-
-    def test_incremental_replacement_persists_index_and_fingerprint(self):
-        previous_embed_model = Settings.__dict__["_embed_model"]
-        embed_model = MockEmbedding(embed_dim=4)
-        Settings.embed_model = embed_model
-
-        try:
-            with tempfile.TemporaryDirectory() as temporary_directory:
-                root = Path(temporary_directory)
-                storage_dir = root / "vector_index"
-                pdf_path = root / "updated.pdf"
-                pdf_path.write_bytes(b"updated PDF content")
-                source_path = ingestion._source_path(pdf_path)
-
-                old_node = TextNode(
-                    id_="old-node",
-                    text="old legal text",
-                    metadata={"source_path": source_path},
-                )
-                old_index = VectorStoreIndex([old_node], show_progress=False)
-                old_index.storage_context.persist(persist_dir=str(storage_dir))
-                (storage_dir / ingestion.INGESTION_MANIFEST_NAME).write_text(
-                    json.dumps({
-                        "version": 1,
-                        "sources": {source_path: "old-fingerprint"},
-                    }),
-                    encoding="utf-8",
-                )
-
-                parsed_document = Document(
-                    text="updated legal text",
-                    metadata={"source_path": source_path},
-                )
-                new_node = TextNode(
-                    id_="new-node",
-                    text="updated legal text",
-                    metadata={"source_path": source_path},
-                )
-
-                with (
-                    patch.object(ingestion, "STORAGE_DIR", storage_dir),
-                    patch.object(
-                        ingestion,
-                        "get_embedding_model",
-                        return_value=embed_model,
-                    ),
-                    patch.object(
-                        ingestion,
-                        "load_pdfs",
-                        return_value=[parsed_document],
-                    ),
-                    patch.object(
-                        ingestion,
-                        "_build_nodes",
-                        return_value=[new_node],
-                    ),
-                ):
-                    ingestion.ingest_documents([pdf_path])
-
-                updated_index = load_index_from_storage(
-                    StorageContext.from_defaults(persist_dir=str(storage_dir))
-                )
-                self.assertEqual(set(updated_index.docstore.docs), {"new-node"})
-                manifest = json.loads(
-                    (storage_dir / ingestion.INGESTION_MANIFEST_NAME).read_text(
-                        encoding="utf-8"
-                    )
-                )
-                self.assertEqual(
-                    manifest["sources"][source_path],
-                    ingestion._file_fingerprint(pdf_path),
-                )
-        finally:
-            Settings._embed_model = previous_embed_model
-
 
 if __name__ == "__main__":
     unittest.main()

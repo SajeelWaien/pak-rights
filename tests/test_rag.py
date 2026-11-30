@@ -19,11 +19,11 @@ class RagIndexLoadingTest(unittest.TestCase):
                 patch.object(rag, "_INDEX", None),
                 patch.object(rag, "STORAGE_DIR", storage_dir),
                 patch.object(rag, "Settings", SimpleNamespace(embed_model=None)),
-                patch.object(rag, "get_embedding_model", return_value=object()),
-                patch.object(rag, "StorageContext") as storage_context,
+                patch.object(rag, "get_embedding_model", return_value=object()) as get_embedding,
+                patch.object(rag, "create_qdrant_client", return_value=object()) as client,
                 patch.object(
                     rag,
-                    "load_index_from_storage",
+                    "load_qdrant_index",
                     return_value=index
                 ) as load_index,
             ):
@@ -32,7 +32,26 @@ class RagIndexLoadingTest(unittest.TestCase):
 
         self.assertIs(first, index)
         self.assertIs(second, index)
-        load_index.assert_called_once_with(storage_context.from_defaults.return_value)
+        load_index.assert_called_once_with(
+            get_embedding.return_value,
+            client=client.return_value,
+        )
+
+    def test_legacy_index_requires_migration_when_qdrant_is_empty(self):
+        with TemporaryDirectory() as temp_dir:
+            storage_dir = Path(temp_dir)
+            (storage_dir / "docstore.json").touch()
+
+            with (
+                patch.object(rag, "_INDEX", None),
+                patch.object(rag, "STORAGE_DIR", storage_dir),
+                patch.object(rag, "Settings", SimpleNamespace(embed_model=None)),
+                patch.object(rag, "get_embedding_model", return_value=object()),
+                patch.object(rag, "create_qdrant_client", return_value=object()),
+                patch.object(rag, "load_qdrant_index", return_value=None),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "migrate_vector_index"):
+                    rag.initialize_index()
 
     def test_whatsapp_formatting_is_only_added_to_whatsapp_prompt(self):
         index = Mock()
