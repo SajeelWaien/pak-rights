@@ -83,9 +83,10 @@ app.add_middleware(
 
 @app.get("/health")
 def health():
+    index_ready = INDEX_DIR.exists()
     return {
-        "status": "ok",
-        "index_ready": INDEX_DIR.exists()
+        "status": "ok" if index_ready else "degraded",
+        "index_ready": index_ready
     }
 
 

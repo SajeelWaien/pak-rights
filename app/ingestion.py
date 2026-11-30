@@ -1,6 +1,8 @@
+import argparse
 import hashlib
 import os
 import re
+import sys
 import shutil
 import tempfile
 import uuid
@@ -10,14 +12,21 @@ import time
 import httpx
 
 from pathlib import Path
+from collections.abc import Sequence
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import pymupdf
 
 from llama_index.core import (
     Document,
     Settings,
+    StorageContext,
     VectorStoreIndex
 )
+from llama_index.core import load_index_from_storage
 from llama_index.core.node_parser import (
     SemanticSplitterNodeParser,
     SentenceSplitter
@@ -27,9 +36,9 @@ from llama_index.core.schema import TextNode
 from app.config import get_embedding_model
 from app.config import LLAMA_PARSE_API_KEY
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.getenv("PAK_RIGHTS_DATA_DIR", str(PROJECT_ROOT / "data")))
 STORAGE_DIR = PROJECT_ROOT / "storage" / "vector_index"
+INGESTION_MANIFEST_NAME = "ingestion_manifest.json"
 
 SEMANTIC_SPLIT_MIN_TOKENS = 400
 MAX_FALLBACK_CHUNK_TOKENS = 850
@@ -60,6 +69,20 @@ def _normalize_for_match(value: str) -> str:
     value = re.sub(r"\[[^\]]+\]\s*$", "", value)
     value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
     return re.sub(r"\s+", " ", value).strip().upper()
+
+
+def _load_pdf_path_rename_map() -> dict[str, str]:
+    map_path = DATA_DIR / ".pdf_path_map.json"
+    if not map_path.is_file():
+        return {}
+
+    try:
+        data = json.loads(map_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+    renames = data.get("renames", {})
+    return renames if isinstance(renames, dict) else {}
 
 
 def _load_province_manifest_metadata() -> dict[str, dict[str, str]]:
@@ -104,6 +127,13 @@ def _load_province_manifest_metadata() -> dict[str, dict[str, str]]:
                     normalized = _normalize_for_match(Path(key).stem)
                     if normalized:
                         metadata_by_key.setdefault(normalized, metadata)
+
+    for original_relative, shortened_relative in _load_pdf_path_rename_map().items():
+        original_name = _normalize_for_match(Path(original_relative).stem)
+        shortened_name = _normalize_for_match(Path(shortened_relative).stem)
+        metadata = metadata_by_key.get(original_name) or metadata_by_key.get(shortened_name)
+        if metadata:
+            metadata_by_key.setdefault(original_name, metadata)
 
     return metadata_by_key
 
@@ -190,6 +220,14 @@ def _parse_provision_heading(
     return None
 
 
+def _source_path(pdf_path: Path) -> str:
+    resolved_path = pdf_path.resolve()
+    try:
+        return resolved_path.relative_to(DATA_DIR.resolve()).as_posix()
+    except ValueError:
+        return resolved_path.as_posix()
+
+
 def _context_prefix(
     act_title: str,
     part_number: str | None,
@@ -261,10 +299,7 @@ def _parse_pdf_pages(pdf_path: Path, pages: list[str]) -> list[Document]:
         if body:
             page_numbers = [page for _, page in current["lines"]]
             sequence = len(documents) + 1
-            try:
-                source_path = pdf_path.relative_to(DATA_DIR).as_posix()
-            except ValueError:
-                source_path = pdf_path.as_posix()
+            source_path = _source_path(pdf_path)
             provision_id = hashlib.sha256(
                 f"{source_path}|{current['number']}|{min(page_numbers)}|{sequence}".encode(
                     "utf-8"
@@ -510,18 +545,138 @@ def _extract_pdf_pages(pdf_path: Path) -> tuple[list[str], dict[str, int]]:
     }
 
 
-def load_pdfs() -> list[Document]:
-    documents = []
+def _validate_pdf_paths(pdf_paths: Sequence[str | Path]) -> list[Path]:
+    print(
+        f"Validating {len(pdf_paths)} PDF path(s) for ingestion",
+        flush=True,
+    )
+    validated_paths = []
+    for pdf_path in pdf_paths:
+        resolved_path = Path(pdf_path).expanduser().resolve()
+
+        if resolved_path.is_dir():
+            discovered = (
+                candidate
+                for candidate in resolved_path.rglob("*")
+                if candidate.is_file()
+                and candidate.suffix.lower() == ".pdf"
+            )
+            for candidate in discovered:
+                validated_paths.append(candidate.resolve())
+            continue
+
+        if resolved_path.suffix.lower() != ".pdf":
+            raise ValueError(
+                f"Expected a PDF file or directory: {resolved_path}"
+            )
+        if not resolved_path.is_file():
+            raise FileNotFoundError(f"PDF file does not exist: {resolved_path}")
+        validated_paths.append(resolved_path)
+
+    return sorted(set(validated_paths), key=str)
+
+
+def _windows_extended_path(path: Path) -> str:
+    if os.name != "nt":
+        return str(path)
+    absolute = str(path.resolve())
+    if absolute.startswith("\\\\?\\"):
+        return absolute
+    return "\\\\?\\" + absolute
+
+
+def _safe_pdf_name(stem: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9]+", " ", stem).strip()
+    stem = re.sub(r"\s+", " ", stem)
+    return (stem[:55].rstrip() or "PDF")
+
+
+def _shorten_overlong_pdf_paths(threshold: int = 240) -> int:
+    if os.name != "nt" or not DATA_DIR.is_dir():
+        return 0
+
+    map_path = DATA_DIR / ".pdf_path_map.json"
+    path_map: dict[str, object] = {"renames": {}}
+    if map_path.is_file():
+        try:
+            loaded = json.loads(map_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                path_map = loaded
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    renames = path_map.setdefault("renames", {})
+    if not isinstance(renames, dict):
+        renames = {}
+        path_map["renames"] = renames
+
+    renamed_count = 0
+    for pdf_path in DATA_DIR.rglob("*.pdf"):
+        absolute = str(pdf_path.resolve())
+        if len(absolute) < threshold:
+            continue
+
+        relative_old = pdf_path.relative_to(DATA_DIR).as_posix()
+        digest = hashlib.sha1(relative_old.encode("utf-8")).hexdigest()[:10]
+        stem = _safe_pdf_name(pdf_path.stem)
+
+        suffix = 1
+        while True:
+            suffix_text = "" if suffix == 1 else f"-{suffix}"
+            destination = pdf_path.parent / f"{stem}-{digest}{suffix_text}.pdf"
+            if not destination.exists():
+                break
+            suffix += 1
+
+        try:
+            os.rename(
+                _windows_extended_path(pdf_path),
+                _windows_extended_path(destination),
+            )
+        except OSError:
+            continue
+
+        renames[relative_old] = destination.relative_to(DATA_DIR).as_posix()
+        renamed_count += 1
+
+    if renamed_count:
+        try:
+            map_path.write_text(
+                json.dumps(path_map, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    return renamed_count
+
+
+def _all_pdf_paths() -> list[Path]:
     if not DATA_DIR.is_dir():
         raise FileNotFoundError(
             f"Corpus directory does not exist: {DATA_DIR}. "
             "Mount the law corpus there or set PAK_RIGHTS_DATA_DIR."
         )
-    pdf_paths = sorted(DATA_DIR.rglob("*.pdf"))
+
+    renamed_count = _shorten_overlong_pdf_paths()
+    if renamed_count:
+        print(
+            f"PDF path normalization checkpoint: shortened {renamed_count} path(s)",
+            flush=True,
+        )
+    return _validate_pdf_paths(DATA_DIR.rglob("*.pdf"))
+
+
+def load_pdfs(pdf_paths: Sequence[str | Path] | None = None) -> list[Document]:
+    documents = []
+    if pdf_paths is None:
+        pdf_paths = _all_pdf_paths()
+    else:
+        pdf_paths = _validate_pdf_paths(pdf_paths)
     zero_provision_files = 0
     scanned_page_count = 0
     print(
-        f"PDF discovery complete: found {len(pdf_paths)} PDF(s) under {DATA_DIR}",
+        f"PDF discovery complete: found {len(pdf_paths)} PDF(s)",
         flush=True,
     )
 
@@ -645,7 +800,59 @@ def _build_nodes(documents: list[Document]) -> list[TextNode]:
     return nodes
 
 
-def _persist_index(index: VectorStoreIndex) -> None:
+def _file_fingerprint(pdf_path: Path) -> str:
+    digest = hashlib.sha256()
+    with pdf_path.open("rb") as pdf_file:
+        for block in iter(lambda: pdf_file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _load_source_fingerprints(
+    index: VectorStoreIndex
+) -> dict[str, str | None]:
+    manifest_path = STORAGE_DIR / INGESTION_MANIFEST_NAME
+    if manifest_path.exists():
+        with manifest_path.open("r", encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+        sources = manifest.get("sources")
+        if not isinstance(sources, dict):
+            raise ValueError(
+                f"Invalid ingestion manifest: expected a sources map in {manifest_path}"
+            )
+        if any(
+            not isinstance(source_path, str)
+            or fingerprint is not None
+            and not isinstance(fingerprint, str)
+            for source_path, fingerprint in sources.items()
+        ):
+            raise ValueError(f"Invalid source entry in ingestion manifest: {manifest_path}")
+        source_fingerprints = dict(sources)
+    else:
+        source_fingerprints = {}
+
+    for node in index.docstore.docs.values():
+        source_path = node.metadata.get("source_path")
+        if source_path:
+            source_fingerprints.setdefault(source_path, None)
+    return source_fingerprints
+
+
+def _node_ids_for_sources(
+    index: VectorStoreIndex,
+    source_paths: set[str],
+) -> list[str]:
+    return [
+        node_id
+        for node_id, node in index.docstore.docs.items()
+        if node.metadata.get("source_path") in source_paths
+    ]
+
+
+def _persist_index(
+    index: VectorStoreIndex,
+    source_fingerprints: dict[str, str | None],
+) -> None:
     STORAGE_DIR.parent.mkdir(parents=True, exist_ok=True)
     print(
         f"Persistence checkpoint: creating temporary index at {STORAGE_DIR.parent}",
@@ -664,6 +871,18 @@ def _persist_index(index: VectorStoreIndex) -> None:
     try:
         print("Persistence checkpoint: writing index files", flush=True)
         index.storage_context.persist(persist_dir=str(temporary_dir))
+        manifest_path = temporary_dir / INGESTION_MANIFEST_NAME
+        with manifest_path.open("w", encoding="utf-8") as manifest_file:
+            json.dump(
+                {
+                    "version": 1,
+                    "sources": source_fingerprints,
+                },
+                manifest_file,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
         print("Persistence checkpoint: temporary index write complete", flush=True)
         if STORAGE_DIR.exists():
             backup_dir = STORAGE_DIR.with_name(
@@ -699,14 +918,111 @@ def _persist_index(index: VectorStoreIndex) -> None:
             print("Persistence checkpoint: cleaned temporary directory", flush=True)
 
 
-def ingest_documents():
+def _load_existing_index(
+    embed_model=None,
+) -> VectorStoreIndex | None:
+    if not STORAGE_DIR.exists():
+        return None
+    if not (STORAGE_DIR / "docstore.json").exists():
+        raise FileNotFoundError(
+            f"Index directory exists but is incomplete: {STORAGE_DIR}"
+        )
+
+    storage_context = StorageContext.from_defaults(
+        persist_dir=str(STORAGE_DIR)
+    )
+    return load_index_from_storage(
+        storage_context,
+        embed_model=embed_model,
+    )
+
+
+def ingest_documents(
+    pdf_paths: Sequence[str | Path] | None = None,
+    *,
+    full_rebuild: bool = False,
+) -> VectorStoreIndex:
+    incremental = not full_rebuild and pdf_paths is not None
+    cli_args = ", ".join(str(path) for path in pdf_paths) if pdf_paths else ""
+    print(
+        "Ingestion checkpoint: starting "
+        f"mode={'incremental' if incremental else 'full-rebuild'} "
+        f"full_rebuild={full_rebuild} cli_arg={cli_args}",
+        flush=True,
+    )
+
+    if full_rebuild and pdf_paths is not None:
+        raise ValueError("Full rebuild mode does not accept specific PDF paths.")
+
+    rebuild = full_rebuild or pdf_paths is None
+    paths = _all_pdf_paths() if rebuild else _validate_pdf_paths(pdf_paths)
+    if not paths:
+        raise ValueError("No PDF files were provided for ingestion.")
+
+    if (
+        not rebuild
+        and (
+            not STORAGE_DIR.exists()
+            or not (STORAGE_DIR / "docstore.json").exists()
+        )
+    ):
+        raise FileNotFoundError(
+            "No existing vector index was found. Run --full-rebuild first."
+        )
+
     print("Ingestion checkpoint: loading embedding model", flush=True)
-    Settings.embed_model = get_embedding_model()
+    embed_model = get_embedding_model()
+    Settings.embed_model = embed_model
     print("Ingestion checkpoint: embedding model ready", flush=True)
 
-    documents = load_pdfs()
+    existing_index = (
+        None if rebuild else _load_existing_index(embed_model=embed_model)
+    )
+
+    source_fingerprints = (
+        _load_source_fingerprints(existing_index)
+        if existing_index is not None
+        else {}
+    )
+    requested_fingerprints = {
+        _source_path(pdf_path): _file_fingerprint(pdf_path)
+        for pdf_path in paths
+    }
+
+    paths_to_process = paths
+    if existing_index is not None:
+        paths_to_process = [
+            pdf_path
+            for pdf_path in paths
+            if source_fingerprints.get(_source_path(pdf_path))
+            != requested_fingerprints[_source_path(pdf_path)]
+        ]
+        if not paths_to_process:
+            print("Ingestion checkpoint: all requested PDFs are unchanged", flush=True)
+            return existing_index
+
+    documents = load_pdfs(paths_to_process)
     if not documents:
         raise ValueError("No extractable legal PDF text found.")
+    processed_source_paths = {
+        document.metadata["source_path"]
+        for document in documents
+    }
+    requested_source_paths = {
+        _source_path(pdf_path)
+        for pdf_path in paths_to_process
+    }
+    unparsed_source_paths = requested_source_paths - processed_source_paths
+    if not rebuild and unparsed_source_paths:
+        print(
+            "Ingestion checkpoint: skipping PDFs with no parsed provisions: "
+            + ", ".join(sorted(unparsed_source_paths)),
+            flush=True,
+        )
+        source_fingerprints.update({
+            source_path: requested_fingerprints[source_path]
+            for source_path in unparsed_source_paths
+        })
 
     nodes = _build_nodes(documents)
     if not nodes:
@@ -717,12 +1033,25 @@ def ingest_documents():
         f"for {len(nodes)} chunk(s)",
         flush=True,
     )
-    index = VectorStoreIndex(
-        nodes,
-        show_progress=True
-    )
+    if rebuild or existing_index is None:
+        index = VectorStoreIndex(nodes, show_progress=True)
+        source_fingerprints = requested_fingerprints
+    else:
+        old_node_ids = _node_ids_for_sources(
+            existing_index,
+            processed_source_paths,
+        )
+        if old_node_ids:
+            existing_index.delete_nodes(old_node_ids, delete_from_docstore=True)
+        existing_index.insert_nodes(nodes, show_progress=True)
+        index = existing_index
+        source_fingerprints.update({
+            source_path: requested_fingerprints[source_path]
+            for source_path in processed_source_paths
+        })
+
     print("Ingestion checkpoint: vector index construction complete", flush=True)
-    _persist_index(index)
+    _persist_index(index, source_fingerprints)
 
     semantic_count = sum(
         node.metadata.get("chunking_strategy") == "semantic"
@@ -741,5 +1070,49 @@ def ingest_documents():
     return index
 
 
+def reset_index() -> None:
+    if STORAGE_DIR.exists():
+        shutil.rmtree(STORAGE_DIR)
+        print(f"Vector index reset: removed {STORAGE_DIR}", flush=True)
+    else:
+        print(f"Vector index reset: no saved index at {STORAGE_DIR}", flush=True)
+    print(
+        "Source PDFs were left untouched. Restart the API to rebuild the index.",
+        flush=True,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Incrementally update, rebuild, or reset the legal vector index."
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--incremental",
+        nargs="+",
+        metavar="PDF_OR_FOLDER",
+        type=Path,
+        help="Add or update specified PDF files or folders (recursive).",
+    )
+    modes.add_argument(
+        "--full-rebuild",
+        action="store_true",
+        help="Rebuild the index from all PDFs under PAK_RIGHTS_DATA_DIR.",
+    )
+    modes.add_argument(
+        "--reset",
+        action="store_true",
+        help="Remove only the saved vector index; the next API startup rebuilds it.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.reset:
+        reset_index()
+    elif args.incremental is not None:
+        ingest_documents(args.incremental)
+    else:
+        ingest_documents(full_rebuild=True)
+
+
 if __name__ == "__main__":
-    ingest_documents()
+    main()

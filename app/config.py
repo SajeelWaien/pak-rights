@@ -1,5 +1,8 @@
 import os
+import time
 from dotenv import load_dotenv
+
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from llama_index.core import Settings
 from llama_index.core.node_parser import SentenceSplitter
@@ -55,9 +58,50 @@ class TokenLimitedOpenAILikeEmbedding(OpenAILikeEmbedding):
             if not request_texts:
                 return
 
-            embeddings = super(
-                TokenLimitedOpenAILikeEmbedding, self
-            )._get_text_embeddings(request_texts)
+            def request_embeddings(texts: list[str]) -> list[list[float]]:
+                max_attempts = 6
+                for attempt in range(1, max_attempts + 1):
+                    try:
+                        return super(
+                            TokenLimitedOpenAILikeEmbedding, self
+                        )._get_text_embeddings(texts)
+                    except (APIConnectionError, APITimeoutError) as error:
+                        retryable = True
+                        status_code = None
+                        last_error = error
+                    except APIStatusError as error:
+                        retryable = error.status_code in {429, 502, 503, 504}
+                        status_code = error.status_code
+                        last_error = error
+
+                    if not retryable:
+                        raise last_error
+
+                    if status_code in {502, 503, 504} and len(texts) > 1:
+                        split_index = (len(texts) + 1) // 2
+                        print(
+                            f"Embedding batch retry: provider {status_code}; "
+                            f"splitting {len(texts)} inputs",
+                            flush=True,
+                        )
+                        left = request_embeddings(texts[:split_index])
+                        right = request_embeddings(texts[split_index:])
+                        return left + right
+
+                    if attempt == max_attempts:
+                        raise last_error
+
+                    delay = min(2 ** attempt, 30)
+                    print(
+                        f"Embedding batch retry {attempt}/{max_attempts - 1}; "
+                        f"waiting {delay}s",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+
+                raise RuntimeError("Embedding retry loop exited unexpectedly")
+
+            embeddings = request_embeddings(request_texts)
             if len(embeddings) != len(request_metadata):
                 raise RuntimeError(
                     "Embedding response count did not match request count."
@@ -139,7 +183,7 @@ def get_embedding_model():
         model_name=EMBEDDING_MODEL,
         api_base=BASE_URL,
         api_key=API_KEY,
-        embed_batch_size=10,
+        embed_batch_size=5,
         max_request_tokens=EMBEDDING_MAX_REQUEST_TOKENS,
     )
 
