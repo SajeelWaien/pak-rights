@@ -141,6 +141,78 @@ class RagIndexLoadingTest(unittest.TestCase):
             "guidance",
         )
 
+    def test_brief_mode_adds_instructions_and_token_cap_only_when_requested(self):
+        index = Mock()
+
+        with (
+            patch.object(rag, "initialize_index", return_value=index),
+            patch.object(rag, "get_llm") as get_llm,
+            patch.object(rag, "get_memory"),
+        ):
+            rag.create_chat_engine(
+                "conversation-id",
+                "model",
+                brief=True,
+            )
+            brief_prompt = index.as_chat_engine.call_args.kwargs["system_prompt"]
+            get_llm.assert_called_once_with(
+                "model",
+                max_tokens=rag.BRIEF_ANSWER_MAX_TOKENS,
+            )
+
+            get_llm.reset_mock()
+            rag.create_chat_engine("conversation-id", "model")
+            normal_prompt = index.as_chat_engine.call_args.kwargs["system_prompt"]
+            get_llm.assert_called_once_with("model")
+
+        self.assertIn("Brief answer mode", brief_prompt)
+        self.assertIn("400 words", brief_prompt)
+        self.assertIn("3,700 characters", brief_prompt)
+        self.assertIn("Do not add a separate", brief_prompt)
+        self.assertNotIn("Brief answer mode", normal_prompt)
+
+    def test_brief_mode_can_disable_the_token_guard(self):
+        index = Mock()
+
+        with (
+            patch.object(rag, "initialize_index", return_value=index),
+            patch.object(rag, "BRIEF_ANSWER_MAX_TOKENS", 0),
+            patch.object(rag, "get_llm") as get_llm,
+            patch.object(rag, "get_memory"),
+        ):
+            rag.create_chat_engine(
+                "conversation-id",
+                "model",
+                brief=True,
+            )
+            prompt = index.as_chat_engine.call_args.kwargs["system_prompt"]
+
+        get_llm.assert_called_once_with("model")
+        self.assertIn("Brief answer mode", prompt)
+
+    def test_ask_stream_forwards_brief_to_the_chat_engine(self):
+        engine = Mock()
+        engine.stream_chat.return_value = SimpleNamespace(
+            response_gen=iter([]),
+            source_nodes=[],
+        )
+
+        with patch.object(
+            rag,
+            "create_chat_engine",
+            return_value=engine,
+        ) as create_engine:
+            list(
+                rag.ask_stream(
+                    conversation_id="conversation-id",
+                    question="Question?",
+                    model_name="model",
+                    brief=True,
+                )
+            )
+
+        self.assertTrue(create_engine.call_args.kwargs["brief"])
+
     def test_whatsapp_formatting_is_only_added_to_whatsapp_prompt(self):
         index = Mock()
 

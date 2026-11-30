@@ -85,6 +85,33 @@ another question.
 Incomplete replies and refusals are answered on a best-effort basis. The answer
 guidance names the missing facts and tells the model not to ask them again.
 
+## Brief mode
+
+Prefix a request with `/brief` on WhatsApp or on either web endpoint:
+
+```
+/brief My landlord is refusing to return my security deposit.
+```
+
+The modifier is stripped before the intake gate. Brief mode targets an answer
+body of about 400 words, with a hard ceiling of 3,700 characters, leaving room
+under the 4,096-character WhatsApp message limit. The model is told to lead with
+a direct answer, use at most five short points, avoid tables and long quotations,
+and not add its own "Sources" section. Source references are appended by the
+application. If the body and sources together exceed 4,096 characters, the
+existing splitter sends the remainder as a following message. Nothing is
+truncated.
+
+If the request needs clarification, the brief preference is stored with the
+pending round and applies to the final answer even when the reply does not
+repeat `/brief`. A clearly unrelated new topic starts a fresh round and is brief
+only when that new message also includes `/brief`.
+
+`BRIEF_MAX_TOKENS` (default `2000`) caps model generation for brief requests as
+a runaway guard. It is deliberately high enough for a normal brief answer; the
+prompt remains the primary length control. Set it to `0` to disable the guard.
+Normal requests keep the model default.
+
 ## Web API
 
 `POST /chat` is now stateful. Clients must persist `conversation_id` and send it
@@ -134,6 +161,9 @@ the `clarification` event for styling or to show a numbered prompt.
 `/answer` skips clarification. If a pending round exists, it produces a
 best-effort answer without further questions.
 
+Both `/chat` and `/chat/stream` accept `/brief` as a leading modifier. A
+`/brief` with no question returns HTTP 400.
+
 ## WhatsApp
 
 The same `prepare_turn` step runs before RAG. On a clarification turn the user
@@ -142,6 +172,8 @@ assistant receives the original question and the user's reply as case context.
 
 - `/new` clears pending clarification state for the old conversation and starts
   a new conversation ID.
+- `/brief <question>` enables brief mode. `/brief` without a question returns a
+  short usage message.
 - `/answer`, "just answer", "I don't know", and "skip" produce a best-effort
   answer without another batch.
 - The "processing" acknowledgement is sent only when the assistant is about to
@@ -166,12 +198,14 @@ CREATE TABLE clarification_sessions (
     conversation_id TEXT PRIMARY KEY,
     original_question TEXT NOT NULL,
     questions_json TEXT NOT NULL,
+    brief INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 ```
 
-The database uses WAL mode. Pending state expires after
+The database uses WAL mode. Existing databases created before brief mode are
+migrated automatically by adding the `brief` column. Pending state expires after
 `CLARIFICATION_STATE_TTL_HOURS` hours. State is deleted only after an answer is
 successfully generated, so a failed RAG call can be retried. The old
 `clarification_state` table in `storage/chat_history.db` is unused and left
@@ -184,6 +218,7 @@ untouched.
 | `CLARIFICATION_MAX_QUESTIONS` | `3` | `0` disables the intake step; allowed range `0-5`. |
 | `CLARIFICATION_STATE_TTL_HOURS` | `24` | Pending state lifetime. |
 | `CLARIFICATION_DB_PATH` | `./storage/clarification.sqlite3` | State database path. |
+| `BRIEF_MAX_TOKENS` | `2000` | Output-token guard for `/brief` requests; `0` disables it. |
 
 The intake decision and reply extraction use the same model as the selected
 chat request with `temperature=0` and a small output cap. No additional

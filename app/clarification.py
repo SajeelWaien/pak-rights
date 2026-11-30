@@ -67,6 +67,7 @@ class ClarificationState:
     original_question: str
     questions: tuple[str, ...]
     updated_at: datetime
+    brief: bool = False
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class PreparedTurn:
     message: str | None = None
     case_context: str | None = None
     answer_guidance: str | None = None
+    brief: bool = False
 
     @property
     def needs_clarification(self) -> bool:
@@ -115,11 +117,27 @@ class ClarificationStore:
                         conversation_id TEXT PRIMARY KEY,
                         original_question TEXT NOT NULL,
                         questions_json TEXT NOT NULL,
+                        brief INTEGER NOT NULL DEFAULT 0,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL
                     )
                     """
                 )
+
+                columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(clarification_sessions)"
+                    )
+                }
+                if "brief" not in columns:
+                    conn.execute(
+                        """
+                        ALTER TABLE clarification_sessions
+                        ADD COLUMN brief INTEGER NOT NULL DEFAULT 0
+                        """
+                    )
+
                 conn.commit()
 
             self._schema_ready = True
@@ -141,7 +159,7 @@ class ClarificationStore:
             row = conn.execute(
                 """
                 SELECT conversation_id, original_question, questions_json,
-                       updated_at
+                       brief, updated_at
                 FROM clarification_sessions
                 WHERE conversation_id = ?
                 """,
@@ -202,6 +220,7 @@ class ClarificationStore:
                 original_question=row["original_question"],
                 questions=clean_questions,
                 updated_at=updated_at,
+                brief=bool(row["brief"]),
             )
 
     def save(
@@ -210,6 +229,7 @@ class ClarificationStore:
         original_question: str,
         questions: list[str] | tuple[str, ...],
         now: datetime | None = None,
+        brief: bool = False,
     ) -> ClarificationState:
         now = now or datetime.now(timezone.utc)
         timestamp = now.isoformat()
@@ -219,18 +239,20 @@ class ClarificationStore:
                 """
                 INSERT INTO clarification_sessions (
                     conversation_id, original_question, questions_json,
-                    created_at, updated_at
+                    brief, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(conversation_id) DO UPDATE SET
                     original_question = excluded.original_question,
                     questions_json = excluded.questions_json,
+                    brief = excluded.brief,
                     updated_at = excluded.updated_at
                 """,
                 (
                     conversation_id,
                     original_question,
                     json.dumps(list(questions), ensure_ascii=False),
+                    int(bool(brief)),
                     timestamp,
                     timestamp,
                 ),
@@ -242,6 +264,7 @@ class ClarificationStore:
             original_question=original_question,
             questions=tuple(questions),
             updated_at=now,
+            brief=bool(brief),
         )
 
     def delete(self, conversation_id: str) -> None:
@@ -295,6 +318,23 @@ def _parse_datetime(value: str) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+_BRIEF_COMMAND = re.compile(r"^\s*/brief(?:\s+|$)", re.IGNORECASE)
+
+
+def extract_brief_modifier(message: str) -> tuple[bool, str]:
+    """Return ``(brief_requested, message_without_modifier)``.
+
+    ``/brief`` is only recognised as a leading command, so a normal sentence
+    that merely contains the word is left untouched.  The command itself may
+    be followed by whitespace and the user's question.
+    """
+
+    match = _BRIEF_COMMAND.match(message)
+    if match is None:
+        return False, message.strip()
+    return True, message[match.end():].strip()
 
 
 def get_clarification_store() -> ClarificationStore:
@@ -836,12 +876,14 @@ def _answer_turn(
     question: str,
     case_context: str | None = None,
     answer_guidance: str | None = None,
+    brief: bool = False,
 ) -> PreparedTurn:
     return PreparedTurn(
         status="answer",
         original_question=question,
         case_context=case_context,
         answer_guidance=answer_guidance,
+        brief=brief,
     )
 
 
@@ -881,9 +923,15 @@ def _start_new_matter(
     store: ClarificationStore,
     max_questions: int,
     llm: Any,
+    brief: bool = False,
 ) -> PreparedTurn:
     if max_questions <= 0:
-        return _answer_turn(message)
+        logger.warning(
+            "Clarification gate disabled (CLARIFICATION_MAX_QUESTIONS=0); "
+            "answering conversation %s directly",
+            conversation_id,
+        )
+        return _answer_turn(message, brief=brief)
 
     history = _recent_history_text(memory)
     prompt = GATE_PROMPT.format(
@@ -899,30 +947,48 @@ def _start_new_matter(
         )
     except Exception:
         logger.exception("Clarification gate failed; answering normally")
-        return _answer_turn(message)
+        return _answer_turn(message, brief=brief)
 
     urgent = decision.urgent or _looks_urgent(message)
     if urgent:
-        return _answer_turn(message, answer_guidance=URGENT_GUIDANCE)
+        return _answer_turn(
+            message,
+            answer_guidance=URGENT_GUIDANCE,
+            brief=brief,
+        )
 
     questions = _validate_questions(
         decision.questions if decision.needs_clarification else [],
         max_questions,
     )
     if not questions:
-        return _answer_turn(message)
+        logger.info(
+            "Clarification gate chose to answer conversation %s directly "
+            "(needs_clarification=%s, urgent=%s)",
+            conversation_id,
+            decision.needs_clarification,
+            urgent,
+        )
+        return _answer_turn(message, brief=brief)
+
+    logger.info(
+        "Clarification gate asked %s question(s) for conversation %s",
+        len(questions),
+        conversation_id,
+    )
 
     try:
         store.save(
             conversation_id=conversation_id,
             original_question=message,
             questions=questions,
+            brief=brief,
         )
     except Exception:
         logger.exception(
             "Could not save clarification state; answering normally"
         )
-        return _answer_turn(message)
+        return _answer_turn(message, brief=brief)
 
     clarification_message = render_clarification_message(questions)
 
@@ -938,13 +1004,14 @@ def _start_new_matter(
             "rolling back pending state"
         )
         delete_clarification_state(conversation_id, store=store)
-        return _answer_turn(message)
+        return _answer_turn(message, brief=brief)
 
     return PreparedTurn(
         status="clarification",
         original_question=message,
         questions=tuple(questions),
         message=clarification_message,
+        brief=brief,
     )
 
 
@@ -956,6 +1023,7 @@ def _continue_pending_matter(
     store: ClarificationStore,
     max_questions: int,
     llm: Any,
+    brief: bool = False,
 ) -> PreparedTurn:
     declined = _looks_like_decline(message)
     decision: IntakeDecision | None = None
@@ -994,6 +1062,9 @@ def _continue_pending_matter(
             store=store,
             max_questions=max_questions,
             llm=llm,
+            # A new matter starts a fresh round.  It inherits brief mode only
+            # when the new message itself carries /brief.
+            brief=brief,
         )
 
     declined = declined or bool(decision and decision.user_declined)
@@ -1009,6 +1080,7 @@ def _continue_pending_matter(
             extraction_failed=extraction_failed,
             urgent=False,
         ),
+        brief=state.brief or brief,
     )
 
 
@@ -1020,6 +1092,7 @@ def prepare_turn(
     store: ClarificationStore | None = None,
     max_questions: int | None = None,
     llm: Any = None,
+    brief: bool = False,
 ) -> PreparedTurn:
     """Decide whether to ask one batch of questions or answer now.
 
@@ -1035,9 +1108,11 @@ def prepare_turn(
     else:
         max_questions = max(0, min(MAX_ALLOWED_QUESTIONS, int(max_questions)))
 
+    parsed_brief, message = extract_brief_modifier(message)
+    brief = brief or parsed_brief
     message = message.strip()
     if not message:
-        return _answer_turn(message)
+        return _answer_turn(message, brief=brief)
 
     with conversation_lock(conversation_id):
         try:
@@ -1046,7 +1121,7 @@ def prepare_turn(
             logger.exception(
                 "Could not read clarification state; answering normally"
             )
-            return _answer_turn(message)
+            return _answer_turn(message, brief=brief)
 
         if pending is not None:
             return _continue_pending_matter(
@@ -1057,6 +1132,7 @@ def prepare_turn(
                 store=store,
                 max_questions=max_questions,
                 llm=llm,
+                brief=brief,
             )
 
         if message.lower() in {"/answer", "/justanswer"}:
@@ -1067,6 +1143,7 @@ def prepare_turn(
                     "clarification. Answer the previous question on a "
                     "best-effort basis and do not ask for more details."
                 ),
+                brief=brief,
             )
 
         return _start_new_matter(
@@ -1077,4 +1154,5 @@ def prepare_turn(
             store=store,
             max_questions=max_questions,
             llm=llm,
+            brief=brief,
         )

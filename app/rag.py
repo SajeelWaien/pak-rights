@@ -1,4 +1,5 @@
 import logging
+import os
 from pathlib import Path
 
 from llama_index.core import Settings
@@ -21,6 +22,16 @@ from app.vector_store import (
 logger = logging.getLogger(__name__)
 STORAGE_DIR = Path(__file__).resolve().parents[1] / "storage" / "vector_index"
 _INDEX = None
+
+DEFAULT_BRIEF_MAX_TOKENS = 2000
+try:
+    BRIEF_ANSWER_MAX_TOKENS = int(
+        os.getenv("BRIEF_MAX_TOKENS", str(DEFAULT_BRIEF_MAX_TOKENS))
+    )
+except ValueError:
+    BRIEF_ANSWER_MAX_TOKENS = DEFAULT_BRIEF_MAX_TOKENS
+if BRIEF_ANSWER_MAX_TOKENS < 0:
+    BRIEF_ANSWER_MAX_TOKENS = DEFAULT_BRIEF_MAX_TOKENS
 
 CHAT_SYSTEM_PROMPT = """
 You are a legal assistant specializing in Pakistani law.
@@ -75,6 +86,20 @@ WhatsApp response formatting:
 - Use short paragraphs or simple numbered or bulleted lists when they make the answer easier to read.
 - Preserve relevant details, relationships, legal qualifications, and citations.
 - Keep source names and page references as readable plain text.
+"""
+
+
+BRIEF_ANSWER_INSTRUCTIONS = """
+Brief answer mode:
+- Hard limit: keep the entire answer under 400 words. Never exceed 3,700 characters.
+- Lead with a direct answer in one or two sentences.
+- Then give no more than five short points or steps in total.
+- Combine related points. Do not add separate sections for options, procedure, remedies, and caveats unless essential.
+- Do not repeat the answer in a closing summary.
+- Do not use tables or long quotations.
+- Do not add a separate "Sources" section; the app supplies source references separately.
+- If more detail would help, offer it in one short sentence instead of including it.
+- Do not omit an essential legal caveat merely to shorten the answer.
 """
 
 
@@ -172,11 +197,15 @@ def _build_chat_system_prompt(
     whatsapp_format=False,
     case_context=None,
     answer_guidance=None,
+    brief=False,
 ):
     system_prompt = CHAT_SYSTEM_PROMPT + FINAL_ANSWER_INSTRUCTIONS
 
     if whatsapp_format:
         system_prompt += WHATSAPP_SYSTEM_INSTRUCTIONS
+
+    if brief:
+        system_prompt += BRIEF_ANSWER_INSTRUCTIONS
 
     if case_context:
         system_prompt += (
@@ -204,11 +233,18 @@ def create_chat_engine(
     memory=None,
     case_context=None,
     answer_guidance=None,
+    brief=False,
 ):
 
     print(f"Creating chat engine for model={model_name}", flush=True)
     index = initialize_index()
-    llm = get_llm(model_name)
+    if brief and BRIEF_ANSWER_MAX_TOKENS > 0:
+        llm = get_llm(
+            model_name,
+            max_tokens=BRIEF_ANSWER_MAX_TOKENS,
+        )
+    else:
+        llm = get_llm(model_name)
 
     if memory is None:
         memory = get_memory(conversation_id)
@@ -217,6 +253,7 @@ def create_chat_engine(
         whatsapp_format=whatsapp_format,
         case_context=case_context,
         answer_guidance=answer_guidance,
+        brief=brief,
     )
 
     condense_prompt = None
@@ -274,6 +311,7 @@ def ask_chat(
     memory=None,
     case_context=None,
     answer_guidance=None,
+    brief=False,
 ):
 
     chat_engine = create_chat_engine(
@@ -284,6 +322,7 @@ def ask_chat(
         memory=memory,
         case_context=case_context,
         answer_guidance=answer_guidance,
+        brief=brief,
     )
 
     response = chat_engine.chat(question)
@@ -302,6 +341,7 @@ def ask_stream(
     memory=None,
     case_context=None,
     answer_guidance=None,
+    brief=False,
 ):
 
     chat_engine = create_chat_engine(
@@ -312,6 +352,7 @@ def ask_stream(
         memory=memory,
         case_context=case_context,
         answer_guidance=answer_guidance,
+        brief=brief,
     )
 
     response = chat_engine.stream_chat(question)

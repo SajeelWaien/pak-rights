@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.clarification import (
     conversation_lock,
     delete_clarification_state,
+    extract_brief_modifier,
     prepare_turn,
 )
 from app.memory import get_memory
@@ -104,6 +105,13 @@ def chat(request: ChatRequest):
             detail="Qdrant vector index is not ready."
         )
 
+    brief, question = extract_brief_modifier(request.question)
+    if brief and not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Please include a question after /brief."
+        )
+
     conversation_id = str(request.conversation_id or uuid4())
 
     try:
@@ -111,9 +119,10 @@ def chat(request: ChatRequest):
             memory = get_memory(conversation_id)
             prepared = prepare_turn(
                 conversation_id=conversation_id,
-                message=request.question,
+                message=question,
                 model_name=request.model,
                 memory=memory,
+                brief=brief,
             )
 
             if prepared.needs_clarification:
@@ -127,11 +136,12 @@ def chat(request: ChatRequest):
 
             result = ask_chat(
                 conversation_id=conversation_id,
-                question=request.question,
+                question=question,
                 model_name=request.model,
                 memory=memory,
                 case_context=prepared.case_context,
                 answer_guidance=prepared.answer_guidance,
+                brief=prepared.brief,
             )
 
             delete_clarification_state(conversation_id)
@@ -161,6 +171,13 @@ def chat_stream(request: ChatRequest):
             detail="Qdrant vector index is not ready."
         )
 
+    brief, question = extract_brief_modifier(request.question)
+    if brief and not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Please include a question after /brief."
+        )
+
     # Reuse existing ID or generate one for a new conversation
     conversation_id = str(
         request.conversation_id or uuid4()
@@ -180,9 +197,10 @@ def chat_stream(request: ChatRequest):
                 memory = get_memory(conversation_id)
                 prepared = prepare_turn(
                     conversation_id=conversation_id,
-                    message=request.question,
+                    message=question,
                     model_name=request.model,
                     memory=memory,
+                    brief=brief,
                 )
 
                 if prepared.needs_clarification:
@@ -209,11 +227,12 @@ def chat_stream(request: ChatRequest):
                 else:
                     for event in ask_stream(
                         conversation_id=conversation_id,
-                        question=request.question,
+                        question=question,
                         model_name=request.model,
                         memory=memory,
                         case_context=prepared.case_context,
                         answer_guidance=prepared.answer_guidance,
+                        brief=prepared.brief,
                     ):
                         yield (
                             "data: "

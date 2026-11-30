@@ -1,6 +1,8 @@
 import json
+import sqlite3
 import unittest
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 from app.clarification import (
     ClarificationStore,
     delete_clarification_state,
+    extract_brief_modifier,
     prepare_turn,
     render_clarification_message,
 )
@@ -68,7 +71,7 @@ class ClarificationFlowTest(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def _save_pending(self, questions=None):
+    def _save_pending(self, questions=None, brief=False):
         questions = questions or [
             "Which province is the rented property in?",
             "Was there a written tenancy agreement?",
@@ -77,6 +80,7 @@ class ClarificationFlowTest(unittest.TestCase):
             CONVERSATION_ID,
             "My landlord is refusing to return my security deposit.",
             questions,
+            brief=brief,
         )
         return questions
 
@@ -453,6 +457,123 @@ class ClarificationFlowTest(unittest.TestCase):
         self.assertEqual(prepared.status, "answer")
         self.assertEqual(len(llm.prompts), 0)
 
+    def test_brief_modifier_is_detected_and_stripped(self):
+        brief, message = extract_brief_modifier(
+            "  /BRIEF My landlord keeps my deposit."
+        )
+        self.assertTrue(brief)
+        self.assertEqual(message, "My landlord keeps my deposit.")
+
+        brief, message = extract_brief_modifier("/briefly explain the law")
+        self.assertFalse(brief)
+        self.assertEqual(message, "/briefly explain the law")
+
+        brief, message = extract_brief_modifier("/brief")
+        self.assertTrue(brief)
+        self.assertEqual(message, "")
+
+    def test_prepare_turn_parses_brief_prefix_and_saves_it(self):
+        llm = FakeLLM(
+            [
+                {
+                    "needs_clarification": True,
+                    "questions": ["Which province is the property in?"],
+                    "urgent": False,
+                }
+            ]
+        )
+
+        prepared = prepare_turn(
+            CONVERSATION_ID,
+            "/brief My landlord keeps my deposit.",
+            "model",
+            memory=FakeMemory(),
+            store=self.store,
+            llm=llm,
+        )
+
+        self.assertEqual(prepared.status, "clarification")
+        self.assertTrue(prepared.brief)
+        self.assertEqual(
+            prepared.original_question,
+            "My landlord keeps my deposit.",
+        )
+        self.assertTrue(self.store.get(CONVERSATION_ID).brief)
+
+    def test_brief_flag_persists_to_the_answer_turn(self):
+        questions = self._save_pending(brief=True)
+        llm = FakeLLM(
+            [
+                {
+                    "topic": "same",
+                    "user_declined": False,
+                    "answers": [
+                        {
+                            "question": questions[0],
+                            "answer": "Punjab",
+                        }
+                    ],
+                }
+            ]
+        )
+
+        prepared = prepare_turn(
+            CONVERSATION_ID,
+            "1. Punjab",
+            "model",
+            memory=FakeMemory(),
+            store=self.store,
+            llm=llm,
+        )
+
+        self.assertEqual(prepared.status, "answer")
+        self.assertTrue(prepared.brief)
+
+    def test_brief_flag_applies_when_user_declines(self):
+        self._save_pending(brief=True)
+
+        prepared = prepare_turn(
+            CONVERSATION_ID,
+            "/answer",
+            "model",
+            memory=FakeMemory(),
+            store=self.store,
+            llm=FakeLLM([]),
+        )
+
+        self.assertEqual(prepared.status, "answer")
+        self.assertTrue(prepared.brief)
+
+    def test_new_topic_does_not_inherit_brief_without_modifier(self):
+        self._save_pending(brief=True)
+        llm = FakeLLM(
+            [
+                {
+                    "topic": "new",
+                    "user_declined": False,
+                    "answers": [],
+                },
+                {
+                    "needs_clarification": True,
+                    "questions": ["Is this a criminal or civil matter?"],
+                    "urgent": False,
+                },
+            ]
+        )
+
+        prepared = prepare_turn(
+            CONVERSATION_ID,
+            "Someone forged my signature on a property document.",
+            "model",
+            memory=FakeMemory(),
+            store=self.store,
+            llm=llm,
+        )
+
+        self.assertEqual(prepared.status, "clarification")
+        self.assertFalse(prepared.brief)
+        self.assertFalse(self.store.get(CONVERSATION_ID).brief)
+
     def test_store_expires_pending_state_after_ttl(self):
         store = ClarificationStore(
             Path(self.temp_dir.name) / "ttl.sqlite3",
@@ -493,6 +614,50 @@ class ClarificationFlowTest(unittest.TestCase):
 
         self.assertIsNone(self.store.get("conversation-a"))
         self.assertIsNotNone(self.store.get("conversation-b"))
+
+    def test_store_migrates_an_existing_database_without_the_brief_column(self):
+        path = Path(self.temp_dir.name) / "old.sqlite3"
+        timestamp = datetime.now(timezone.utc).isoformat()
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE clarification_sessions (
+                    conversation_id TEXT PRIMARY KEY,
+                    original_question TEXT NOT NULL,
+                    questions_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO clarification_sessions (
+                    conversation_id, original_question, questions_json,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    "old-conversation",
+                    "Old question",
+                    json.dumps(["Which province is the property in?"]),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            conn.commit()
+
+        store = ClarificationStore(path)
+
+        self.assertFalse(store.get("old-conversation").brief)
+        store.save(
+            "old-conversation",
+            "Old question",
+            ["Which province is the property in?"],
+            brief=True,
+        )
+        self.assertTrue(store.get("old-conversation").brief)
 
     def test_single_question_is_rendered_without_a_numbered_list(self):
         message = render_clarification_message(

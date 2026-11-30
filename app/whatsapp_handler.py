@@ -3,6 +3,7 @@ import logging
 from app.clarification import (
     conversation_lock,
     delete_clarification_state,
+    extract_brief_modifier,
     prepare_turn,
 )
 from app.memory import get_memory
@@ -23,6 +24,10 @@ DEFAULT_MODEL = "paranine/gpt-oss-120b(high)"
 PROCESSING_MESSAGE = (
     "I'm checking the available legal information. "
     "I'll send the answer shortly."
+)
+BRIEF_USAGE_MESSAGE = (
+    "Use /brief followed by your question, for example:\n"
+    "/brief What are my options?"
 )
 
 
@@ -82,6 +87,15 @@ def process_whatsapp_message(
 
             return
 
+        brief, question_text = extract_brief_modifier(question)
+        if brief and not question_text:
+            send_whatsapp_message(
+                phone_number_id,
+                wa_id,
+                BRIEF_USAGE_MESSAGE
+            )
+            return
+
         conversation_id = get_or_create_conversation(
             phone_number_id,
             wa_id
@@ -93,9 +107,10 @@ def process_whatsapp_message(
             try:
                 prepared = prepare_turn(
                     conversation_id=conversation_id,
-                    message=question,
+                    message=question_text,
                     model_name=DEFAULT_MODEL,
                     memory=memory,
+                    brief=brief,
                 )
             except Exception:
                 logger.exception(
@@ -121,7 +136,7 @@ def process_whatsapp_message(
             sources = []
 
             for event in ask_stream(
-                question=question,
+                question=question_text,
                 model_name=DEFAULT_MODEL,
                 conversation_id=conversation_id,
                 whatsapp_format=True,
@@ -131,6 +146,9 @@ def process_whatsapp_message(
                 ),
                 answer_guidance=(
                     prepared.answer_guidance if prepared is not None else None
+                ),
+                brief=(
+                    prepared.brief if prepared is not None else brief
                 ),
             ):
 

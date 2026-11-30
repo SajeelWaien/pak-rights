@@ -264,6 +264,117 @@ class ChatApiTest(unittest.TestCase):
         self.assertEqual(events[1]["text"] + events[2]["text"], "Legal answer.")
         delete_state.assert_called_once_with("conversation-5")
 
+    def test_brief_prefix_is_stripped_and_forwarded_to_rag(self):
+        prepared = PreparedTurn(
+            status="answer",
+            original_question="My landlord keeps my deposit.",
+            brief=True,
+        )
+
+        with (
+            patch.object(main, "get_memory", return_value=object()),
+            patch.object(
+                main,
+                "prepare_turn",
+                return_value=prepared,
+            ) as prepare,
+            patch.object(
+                main,
+                "ask_chat",
+                return_value={"answer": "Brief answer.", "sources": []},
+            ) as ask_chat,
+            patch.object(main, "delete_clarification_state"),
+        ):
+            response = self.client.post(
+                "/chat",
+                json={
+                    "conversation_id": "conversation-brief",
+                    "question": "/brief My landlord keeps my deposit.",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["answer"], "Brief answer.")
+        self.assertEqual(
+            prepare.call_args.kwargs["message"],
+            "My landlord keeps my deposit.",
+        )
+        self.assertTrue(prepare.call_args.kwargs["brief"])
+        self.assertEqual(
+            ask_chat.call_args.kwargs["question"],
+            "My landlord keeps my deposit.",
+        )
+        self.assertTrue(ask_chat.call_args.kwargs["brief"])
+
+    def test_brief_without_a_question_returns_bad_request(self):
+        with (
+            patch.object(main, "prepare_turn") as prepare,
+            patch.object(main, "ask_chat") as ask_chat,
+        ):
+            response = self.client.post(
+                "/chat",
+                json={"question": "/brief"},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("/brief", response.json()["detail"])
+        prepare.assert_not_called()
+        ask_chat.assert_not_called()
+
+    def test_streaming_brief_without_a_question_returns_bad_request(self):
+        with (
+            patch.object(main, "prepare_turn") as prepare,
+            patch.object(main, "ask_stream") as ask_stream,
+        ):
+            response = self.client.post(
+                "/chat/stream",
+                json={"question": "  /BRIEF  "},
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("/brief", response.json()["detail"])
+        prepare.assert_not_called()
+        ask_stream.assert_not_called()
+
+    def test_streaming_brief_prefix_is_stripped_and_forwarded_to_rag(self):
+        prepared = PreparedTurn(
+            status="answer",
+            original_question="My landlord keeps my deposit.",
+            brief=True,
+        )
+
+        def fake_stream(**kwargs):
+            self.assertEqual(kwargs["question"], "My landlord keeps my deposit.")
+            self.assertTrue(kwargs["brief"])
+            yield {"type": "token", "text": "Brief answer."}
+            yield {"type": "sources", "sources": []}
+
+        with (
+            patch.object(main, "get_memory", return_value=object()),
+            patch.object(main, "prepare_turn", return_value=prepared) as prepare,
+            patch.object(main, "ask_stream", side_effect=fake_stream),
+            patch.object(main, "delete_clarification_state"),
+        ):
+            response = self.client.post(
+                "/chat/stream",
+                json={
+                    "conversation_id": "conversation-brief-stream",
+                    "question": "/brief My landlord keeps my deposit.",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            prepare.call_args.kwargs["message"],
+            "My landlord keeps my deposit.",
+        )
+        self.assertTrue(prepare.call_args.kwargs["brief"])
+        events = self._events(response.text)
+        self.assertEqual(
+            [event["type"] for event in events],
+            ["conversation", "token", "sources", "done"],
+        )
+
     @staticmethod
     def _events(body):
         return [
