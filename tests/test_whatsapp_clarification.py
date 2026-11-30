@@ -1,0 +1,216 @@
+import os
+import unittest
+
+from unittest.mock import patch
+
+os.environ.setdefault("WHATSAPP_ACCESS_TOKEN", "test-token")
+os.environ.setdefault("WHATSAPP_VERIFY_TOKEN", "test-verify")
+os.environ.setdefault("WHATSAPP_APP_SECRET", "test-secret")
+
+from app.clarification import PreparedTurn
+from app import whatsapp_handler
+
+
+class WhatsAppClarificationTest(unittest.TestCase):
+    def test_clarification_sends_only_the_question_without_ack_or_rag(self):
+        prepared = PreparedTurn(
+            status="clarification",
+            original_question="My landlord keeps my deposit.",
+            questions=("Which province is the property in?",),
+            message="To give you a focused answer, I need one detail: ...",
+        )
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="wa-conversation-1",
+            ),
+            patch.object(whatsapp_handler, "get_memory", return_value=object()),
+            patch.object(
+                whatsapp_handler,
+                "prepare_turn",
+                return_value=prepared,
+            ) as prepare,
+            patch.object(whatsapp_handler, "send_whatsapp_message") as send,
+            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+            patch.object(
+                whatsapp_handler,
+                "delete_clarification_state",
+            ) as delete_state,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "message-1",
+                "My landlord keeps my deposit.",
+            )
+
+        send.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            prepared.message,
+        )
+        ask_stream.assert_not_called()
+        delete_state.assert_not_called()
+        prepare.assert_called_once()
+
+    def test_final_answer_uses_case_context_and_appends_sources(self):
+        prepared = PreparedTurn(
+            status="answer",
+            original_question="My landlord keeps my deposit.",
+            case_context="Original question: ...\nA: Punjab",
+            answer_guidance="Do not ask another question.",
+        )
+
+        def fake_stream(**kwargs):
+            self.assertEqual(kwargs["case_context"], prepared.case_context)
+            self.assertEqual(
+                kwargs["answer_guidance"],
+                prepared.answer_guidance,
+            )
+            self.assertTrue(kwargs["whatsapp_format"])
+            self.assertIs(kwargs["memory"], memory)
+            yield {"type": "token", "text": "Here is "}
+            yield {"type": "token", "text": "the answer."}
+            yield {
+                "type": "sources",
+                "sources": [{"file": "Act.pdf", "page": 4}],
+            }
+
+        memory = object()
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="wa-conversation-2",
+            ),
+            patch.object(
+                whatsapp_handler,
+                "get_memory",
+                return_value=memory,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "prepare_turn",
+                return_value=prepared,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "ask_stream",
+                side_effect=fake_stream,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+            patch.object(
+                whatsapp_handler,
+                "delete_clarification_state",
+            ) as delete_state,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "message-2",
+                "Punjab and there was no agreement.",
+            )
+
+        self.assertEqual(send.call_count, 2)
+        self.assertIn("checking the available", send.call_args_list[0].args[2])
+        final_message = send.call_args_list[1].args[2]
+        self.assertIn("Here is the answer.", final_message)
+        self.assertIn("Act.pdf", final_message)
+        self.assertIn("Page 4", final_message)
+        delete_state.assert_called_once_with("wa-conversation-2")
+
+    def test_new_command_clears_pending_state_for_old_conversation(self):
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="old-conversation",
+            ) as get_conversation,
+            patch.object(
+                whatsapp_handler,
+                "create_new_conversation",
+                return_value="new-conversation",
+            ) as create_conversation,
+            patch.object(
+                whatsapp_handler,
+                "delete_clarification_state",
+            ) as delete_state,
+            patch.object(whatsapp_handler, "send_whatsapp_message") as send,
+            patch.object(whatsapp_handler, "prepare_turn") as prepare,
+            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "message-3",
+                "/new",
+            )
+
+        get_conversation.assert_called_once_with("phone-id", "wa-id")
+        delete_state.assert_called_once_with("old-conversation")
+        create_conversation.assert_called_once_with("phone-id", "wa-id")
+        send.assert_called_once()
+        prepare.assert_not_called()
+        ask_stream.assert_not_called()
+
+    def test_prepare_failure_falls_back_to_a_normal_answer(self):
+        def fake_stream(**kwargs):
+            self.assertIsNone(kwargs["case_context"])
+            self.assertIsNone(kwargs["answer_guidance"])
+            yield {"type": "token", "text": "Fallback answer."}
+            yield {"type": "sources", "sources": []}
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="wa-conversation-4",
+            ),
+            patch.object(whatsapp_handler, "get_memory", return_value=object()),
+            patch.object(
+                whatsapp_handler,
+                "prepare_turn",
+                side_effect=RuntimeError("state unavailable"),
+            ),
+            patch.object(
+                whatsapp_handler,
+                "ask_stream",
+                side_effect=fake_stream,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+            patch.object(
+                whatsapp_handler,
+                "delete_clarification_state",
+            ) as delete_state,
+            self.assertLogs("app.whatsapp_handler", level="ERROR"),
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "message-4",
+                "My landlord keeps my deposit.",
+            )
+
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(
+            send.call_args_list[1].args[2],
+            "Fallback answer.",
+        )
+        delete_state.assert_called_once_with("wa-conversation-4")
+
+
+if __name__ == "__main__":
+    unittest.main()

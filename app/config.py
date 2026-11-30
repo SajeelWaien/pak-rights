@@ -188,7 +188,12 @@ def get_embedding_model():
     )
 
 
-def get_llm(model_name="paranine/gpt-oss-120b(high)"):
+def get_llm(
+    model_name="paranine/gpt-oss-120b(high)",
+    *,
+    temperature=0.1,
+    max_tokens=None,
+):
 
     context_window = CHAT_MODELS[model_name]
 
@@ -197,5 +202,7 @@ def get_llm(model_name="paranine/gpt-oss-120b(high)"):
         api_base=BASE_URL,
         api_key=API_KEY,
         is_chat_model=True,
-        context_window=context_window
+        context_window=context_window,
+        temperature=temperature,
+        max_tokens=max_tokens,
     )

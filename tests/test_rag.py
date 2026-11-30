@@ -53,6 +53,94 @@ class RagIndexLoadingTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "migrate_vector_index"):
                     rag.initialize_index()
 
+    def test_case_context_is_added_to_system_and_condense_prompts(self):
+        index = Mock()
+        memory = object()
+
+        with (
+            patch.object(rag, "initialize_index", return_value=index),
+            patch.object(rag, "get_llm"),
+            patch.object(rag, "get_memory") as get_memory,
+        ):
+            rag.create_chat_engine(
+                "conversation-id",
+                "model",
+                memory=memory,
+                case_context=(
+                    "Original question:\nMy landlord keeps my deposit.\n"
+                    "Extracted facts:\n1. Q: Province? A: Punjab"
+                ),
+                answer_guidance="Do not ask another question.",
+            )
+            kwargs = index.as_chat_engine.call_args.kwargs
+
+        get_memory.assert_not_called()
+        self.assertIs(kwargs["memory"], memory)
+        self.assertIn("My landlord keeps my deposit", kwargs["system_prompt"])
+        self.assertIn("A: Punjab", kwargs["system_prompt"])
+        self.assertIn("Do not ask another question", kwargs["system_prompt"])
+        self.assertIn(
+            "Do not ask the user any clarifying questions",
+            kwargs["system_prompt"],
+        )
+
+        condense_text = kwargs["condense_prompt"].format(
+            chat_history="User: My landlord keeps my deposit.",
+            question="Punjab and there was no written agreement.",
+        )
+        self.assertIn("My landlord keeps my deposit", condense_text)
+        self.assertIn("A: Punjab", condense_text)
+        self.assertIn("Punjab and there was no written agreement", condense_text)
+
+    def test_ask_chat_uses_chat_engine_and_returns_sources(self):
+        class FakeResponse:
+            source_nodes = [
+                SimpleNamespace(
+                    node=SimpleNamespace(
+                        metadata={"file_name": "Act.pdf", "page": 3}
+                    ),
+                    score=0.91,
+                )
+            ]
+
+            def __str__(self):
+                return "The legal answer."
+
+        response = FakeResponse()
+
+        engine = Mock()
+        engine.chat.return_value = response
+
+        with patch.object(
+            rag,
+            "create_chat_engine",
+            return_value=engine,
+        ) as create_engine:
+            result = rag.ask_chat(
+                conversation_id="conversation-id",
+                question="Question?",
+                model_name="model",
+                memory=object(),
+                case_context="context",
+                answer_guidance="guidance",
+            )
+
+        self.assertEqual(result["answer"], "The legal answer.")
+        self.assertEqual(
+            result["sources"],
+            [{"file": "Act.pdf", "page": 3, "score": 0.91}],
+        )
+        engine.chat.assert_called_once_with("Question?")
+        create_engine.assert_called_once()
+        self.assertEqual(
+            create_engine.call_args.kwargs["case_context"],
+            "context",
+        )
+        self.assertEqual(
+            create_engine.call_args.kwargs["answer_guidance"],
+            "guidance",
+        )
+
     def test_whatsapp_formatting_is_only_added_to_whatsapp_prompt(self):
         index = Mock()
 

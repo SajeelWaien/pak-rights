@@ -30,6 +30,10 @@ Answer in understandable English.
 Use retrieved legal documents as your primary source of legal authority.
 Use conversation history to understand follow-up questions and the user's situation.
 Never invent legal provisions or citations.
+Cite the relevant source document and page when the retrieved context supports it.
+Distinguish actual legal text from your interpretation.
+Mention important exceptions where the retrieved context supports them.
+If the retrieved context is insufficient, say so.
 Clearly identify uncertainty.
 
 WhatsApp client context:
@@ -39,6 +43,29 @@ WhatsApp client context:
 - Treat the person asking as a client using a shared legal information service.
 - Do not assume retrieved legal documents belong to, were uploaded by, or are personal to the client.
 - Refer to retrieved documents by their source title or neutrally; call a document the client's only if they explicitly say it is theirs.
+"""
+
+FINAL_ANSWER_INSTRUCTIONS = """
+Answering rules:
+- Give the answer now. Do not ask the user any clarifying questions in this response.
+- If a material fact is missing, state the assumption you are making instead of asking for it.
+- Treat facts supplied through the intake step as the user's description of their situation, not as legal authority.
+- Never present an uncertain interpretation as established law.
+"""
+
+
+CASE_CONDENSE_PROMPT_TEMPLATE = """
+Given the conversation history, the user's original legal question, the facts
+they supplied in a clarification reply, and their latest message, rewrite the
+latest message as a complete standalone search query.
+
+Case context:
+{case_context}
+
+Chat History:
+{chat_history}
+Follow Up Input: {question}
+Standalone question:
 """
 
 WHATSAPP_SYSTEM_INSTRUCTIONS = """
@@ -141,23 +168,62 @@ def create_query_engine(model_name, streaming=False):
     return query_engine
 
 
+def _build_chat_system_prompt(
+    whatsapp_format=False,
+    case_context=None,
+    answer_guidance=None,
+):
+    system_prompt = CHAT_SYSTEM_PROMPT + FINAL_ANSWER_INSTRUCTIONS
+
+    if whatsapp_format:
+        system_prompt += WHATSAPP_SYSTEM_INSTRUCTIONS
+
+    if case_context:
+        system_prompt += (
+            "\n\nCase context supplied during intake. Treat the quoted facts as "
+            "the user's description of their situation, not as legal authority:\n"
+            "<case_context>\n"
+            f"{case_context}\n"
+            "</case_context>\n"
+        )
+
+    if answer_guidance:
+        system_prompt += (
+            "\n\nGuidance for this answer:\n"
+            f"{answer_guidance}\n"
+        )
+
+    return system_prompt
+
+
 def create_chat_engine(
     conversation_id,
     model_name,
     streaming=False,
-    whatsapp_format=False
+    whatsapp_format=False,
+    memory=None,
+    case_context=None,
+    answer_guidance=None,
 ):
 
     print(f"Creating chat engine for model={model_name}", flush=True)
     index = initialize_index()
     llm = get_llm(model_name)
 
-    prompt = PromptTemplate(SYSTEM_PROMPT)
+    if memory is None:
+        memory = get_memory(conversation_id)
 
-    memory = get_memory(conversation_id)
-    system_prompt = CHAT_SYSTEM_PROMPT
-    if whatsapp_format:
-        system_prompt += WHATSAPP_SYSTEM_INSTRUCTIONS
+    system_prompt = _build_chat_system_prompt(
+        whatsapp_format=whatsapp_format,
+        case_context=case_context,
+        answer_guidance=answer_guidance,
+    )
+
+    condense_prompt = None
+    if case_context:
+        condense_prompt = PromptTemplate(
+            CASE_CONDENSE_PROMPT_TEMPLATE
+        ).partial_format(case_context=case_context)
 
     chat_engine = index.as_chat_engine(
         chat_mode="condense_plus_context",
@@ -165,25 +231,17 @@ def create_chat_engine(
         memory=memory,
         similarity_top_k=5,
         streaming=streaming,
-        system_prompt=system_prompt
+        system_prompt=system_prompt,
+        condense_prompt=condense_prompt,
     )
 
     return chat_engine
-
-    # query_engine = index.as_query_engine(
-    #     llm=llm,
-    #     similarity_top_k=5,
-    #     text_qa_template=prompt,
-    #     streaming=streaming
-    # )
-
-    # return query_engine
 
 
 def _extract_sources(response):
     sources = []
 
-    for item in response.source_nodes:
+    for item in getattr(response, "source_nodes", None) or []:
 
         metadata = item.node.metadata
 
@@ -208,18 +266,52 @@ def ask(question, model_name="paranine/gpt-oss-120b(high)"):
     }
 
 
+def ask_chat(
+    conversation_id,
+    question,
+    model_name="paranine/gpt-oss-120b(high)",
+    whatsapp_format=False,
+    memory=None,
+    case_context=None,
+    answer_guidance=None,
+):
+
+    chat_engine = create_chat_engine(
+        conversation_id=conversation_id,
+        model_name=model_name,
+        streaming=False,
+        whatsapp_format=whatsapp_format,
+        memory=memory,
+        case_context=case_context,
+        answer_guidance=answer_guidance,
+    )
+
+    response = chat_engine.chat(question)
+
+    return {
+        "answer": str(response).strip(),
+        "sources": _extract_sources(response),
+    }
+
+
 def ask_stream(
     conversation_id,
     question,
     model_name="paranine/gpt-oss-120b(high)",
-    whatsapp_format=False
+    whatsapp_format=False,
+    memory=None,
+    case_context=None,
+    answer_guidance=None,
 ):
 
     chat_engine = create_chat_engine(
         conversation_id=conversation_id,
         model_name=model_name,
         streaming=True,
-        whatsapp_format=whatsapp_format
+        whatsapp_format=whatsapp_format,
+        memory=memory,
+        case_context=case_context,
+        answer_guidance=answer_guidance,
     )
 
     response = chat_engine.stream_chat(question)

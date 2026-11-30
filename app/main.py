@@ -11,8 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.clarification import (
+    conversation_lock,
+    delete_clarification_state,
+    prepare_turn,
+)
 from app.memory import get_memory
-from app.rag import ask, ask_stream, initialize_index, is_index_ready
+from app.rag import ask_chat, ask_stream, initialize_index, is_index_ready
 from app.whatsapp_wh import router as whatsapp_router
 
 
@@ -46,6 +51,9 @@ class Source(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     sources: list[Source]
+    status: Literal["answer", "clarification"] = "answer"
+    clarification_questions: list[str] = Field(default_factory=list)
+    conversation_id: str
 
 
 @asynccontextmanager
@@ -96,13 +104,44 @@ def chat(request: ChatRequest):
             detail="Qdrant vector index is not ready."
         )
 
-    try:
-        result = ask(
-            question=request.question,
-            model_name=request.model
-        )
+    conversation_id = str(request.conversation_id or uuid4())
 
-        return ChatResponse(**result)
+    try:
+        with conversation_lock(conversation_id):
+            memory = get_memory(conversation_id)
+            prepared = prepare_turn(
+                conversation_id=conversation_id,
+                message=request.question,
+                model_name=request.model,
+                memory=memory,
+            )
+
+            if prepared.needs_clarification:
+                return ChatResponse(
+                    answer=prepared.message or "",
+                    sources=[],
+                    status="clarification",
+                    clarification_questions=list(prepared.questions),
+                    conversation_id=conversation_id,
+                )
+
+            result = ask_chat(
+                conversation_id=conversation_id,
+                question=request.question,
+                model_name=request.model,
+                memory=memory,
+                case_context=prepared.case_context,
+                answer_guidance=prepared.answer_guidance,
+            )
+
+            delete_clarification_state(conversation_id)
+
+            return ChatResponse(
+                answer=result["answer"],
+                sources=result["sources"],
+                status="answer",
+                conversation_id=conversation_id,
+            )
 
     except Exception:
         logger.exception("Failed to process legal query")
@@ -135,14 +174,53 @@ def chat_stream(request: ChatRequest):
             "conversation_id": conversation_id,
         })
         yield f"data: {payload}\n\n"
-        
+
         try:
-            for event in ask_stream(
-                conversation_id=conversation_id,
-                question=request.question,
-                model_name=request.model
-            ):
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            with conversation_lock(conversation_id):
+                memory = get_memory(conversation_id)
+                prepared = prepare_turn(
+                    conversation_id=conversation_id,
+                    message=request.question,
+                    model_name=request.model,
+                    memory=memory,
+                )
+
+                if prepared.needs_clarification:
+                    clarification_event = {
+                        "type": "clarification",
+                        "questions": list(prepared.questions),
+                        "message": prepared.message or "",
+                    }
+                    yield (
+                        "data: "
+                        f"{json.dumps(clarification_event, ensure_ascii=False)}"
+                        "\n\n"
+                    )
+                    yield (
+                        "data: "
+                        f"{json.dumps({'type': 'token', 'text': prepared.message or ''}, ensure_ascii=False)}"
+                        "\n\n"
+                    )
+                    yield (
+                        "data: "
+                        f"{json.dumps({'type': 'sources', 'sources': []}, ensure_ascii=False)}"
+                        "\n\n"
+                    )
+                else:
+                    for event in ask_stream(
+                        conversation_id=conversation_id,
+                        question=request.question,
+                        model_name=request.model,
+                        memory=memory,
+                        case_context=prepared.case_context,
+                        answer_guidance=prepared.answer_guidance,
+                    ):
+                        yield (
+                            "data: "
+                            f"{json.dumps(event, ensure_ascii=False)}\n\n"
+                        )
+
+                    delete_clarification_state(conversation_id)
 
             yield 'data: {"type":"done"}\n\n'
         except Exception:
