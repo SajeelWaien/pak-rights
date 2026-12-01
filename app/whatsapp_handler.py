@@ -14,7 +14,9 @@ from app.whatsapp import send_whatsapp_message
 from app.whatsapp_store import (
     claim_message,
     get_or_create_conversation,
-    create_new_conversation
+    create_new_conversation,
+    list_conversations,
+    set_current_conversation,
 )
 
 
@@ -28,6 +30,12 @@ PROCESSING_MESSAGE = (
 BRIEF_USAGE_MESSAGE = (
     "Use /brief followed by your question, for example:\n"
     "/brief What are my options?"
+)
+HISTORY_LIMIT = 5
+HISTORY_PREVIEW_LENGTH = 120
+HISTORY_USAGE_MESSAGE = "Use /history to see your recent conversations."
+RESUME_USAGE_MESSAGE = (
+    "Use /resume followed by a number from your /history list."
 )
 
 
@@ -49,6 +57,35 @@ def _append_sources(answer: str, sources: list[dict]) -> str:
     return answer + "\n\nSources:\n" + "\n".join(source_lines)
 
 
+def _conversation_preview(conversation_id: str) -> str:
+    messages = get_memory(conversation_id).get_all()
+
+    for message in reversed(messages):
+        role = getattr(message, "role", None)
+        role_value = getattr(role, "value", str(role or "")).lower()
+        content = " ".join((getattr(message, "content", "") or "").split())
+        if role_value == "user" and content:
+            if len(content) > HISTORY_PREVIEW_LENGTH:
+                return content[:HISTORY_PREVIEW_LENGTH - 3].rstrip() + "..."
+            return content
+
+    return "No messages yet"
+
+
+def _history_message(conversations: list[dict]) -> str:
+    if not conversations:
+        return "You don't have any saved conversations yet."
+
+    lines = ["Your recent conversations:"]
+    for number, conversation in enumerate(conversations, start=1):
+        created_at = conversation["created_at"][:10]
+        preview = _conversation_preview(conversation["conversation_id"])
+        lines.append(f"{number}. {created_at} - {preview}")
+
+    lines.append("To continue one, send /resume followed by its number.")
+    return "\n".join(lines)
+
+
 def process_whatsapp_message(
     phone_number_id: str,
     wa_id: str,
@@ -67,10 +104,93 @@ def process_whatsapp_message(
     # clarification round.  Use the WhatsApp identity, not the conversation ID,
     # so /new cannot race a message that already read the old conversation.
     with conversation_lock(lock_key):
-        # /new may be sent alone or prefix the first question in a new chat.
         parts = question.strip().split(maxsplit=1)
+        command = parts[0].lower() if parts else ""
+
+        if command == "/history":
+            if len(parts) != 1:
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    HISTORY_USAGE_MESSAGE
+                )
+                return
+
+            try:
+                conversations = list_conversations(
+                    phone_number_id,
+                    wa_id,
+                    limit=HISTORY_LIMIT,
+                )
+                message = _history_message(conversations)
+            except Exception:
+                logger.exception("Could not load WhatsApp conversation history")
+                message = "Sorry, I couldn't load your conversation history."
+
+            send_whatsapp_message(phone_number_id, wa_id, message)
+            return
+
+        if command == "/resume":
+            if len(parts) != 2:
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    RESUME_USAGE_MESSAGE
+                )
+                return
+
+            try:
+                selection = int(parts[1])
+            except ValueError:
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    RESUME_USAGE_MESSAGE
+                )
+                return
+
+            try:
+                conversations = list_conversations(
+                    phone_number_id,
+                    wa_id,
+                    limit=HISTORY_LIMIT,
+                )
+                if not conversations:
+                    message = "You don't have any saved conversations yet."
+                elif selection < 1 or selection > len(conversations):
+                    message = (
+                        "That number isn't in your recent history. "
+                        "Send /history to see the available conversations."
+                    )
+                else:
+                    selected = conversations[selection - 1]
+                    resumed = set_current_conversation(
+                        phone_number_id,
+                        wa_id,
+                        selected["conversation_id"],
+                    )
+                    if resumed:
+                        message = (
+                            f"Resumed conversation from "
+                            f"{selected['created_at'][:10]}. "
+                            "Send your next question to continue."
+                        )
+                    else:
+                        logger.error("Could not select WhatsApp conversation")
+                        message = (
+                            "Sorry, I couldn't resume that conversation. "
+                            "Please try /history again."
+                        )
+            except Exception:
+                logger.exception("Could not resume WhatsApp conversation")
+                message = "Sorry, I couldn't resume that conversation."
+
+            send_whatsapp_message(phone_number_id, wa_id, message)
+            return
+
+        # /new may be sent alone or prefix the first question in a new chat.
         conversation_id = None
-        if parts and parts[0].lower() == "/new":
+        if command == "/new":
             old_conversation_id = get_or_create_conversation(
                 phone_number_id,
                 wa_id

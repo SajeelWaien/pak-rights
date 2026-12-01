@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 import unittest
 
 from unittest.mock import patch
@@ -12,6 +13,175 @@ from app import whatsapp_handler
 
 
 class WhatsAppClarificationTest(unittest.TestCase):
+    def test_history_command_lists_recent_conversations_with_preview(self):
+        memory = SimpleNamespace(
+            get_all=lambda: [
+                SimpleNamespace(
+                    role=SimpleNamespace(value="user"),
+                    content="My landlord kept my deposit.",
+                )
+            ]
+        )
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "list_conversations",
+                return_value=[{
+                    "conversation_id": "conversation-1",
+                    "created_at": "2026-01-02T03:04:05+00:00",
+                }],
+            ) as list_conversations,
+            patch.object(
+                whatsapp_handler,
+                "get_memory",
+                return_value=memory,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+            patch.object(whatsapp_handler, "prepare_turn") as prepare,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "history-message",
+                "/history",
+            )
+
+        list_conversations.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            limit=whatsapp_handler.HISTORY_LIMIT,
+        )
+        send.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            "Your recent conversations:\n"
+            "1. 2026-01-02 - My landlord kept my deposit.\n"
+            "To continue one, send /resume followed by its number.",
+        )
+        prepare.assert_not_called()
+
+    def test_history_preview_is_truncated(self):
+        memory = SimpleNamespace(
+            get_all=lambda: [
+                SimpleNamespace(
+                    role=SimpleNamespace(value="user"),
+                    content="x" * (whatsapp_handler.HISTORY_PREVIEW_LENGTH + 10),
+                )
+            ]
+        )
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "list_conversations",
+                return_value=[{
+                    "conversation_id": "conversation-1",
+                    "created_at": "2026-01-02T03:04:05+00:00",
+                }],
+            ),
+            patch.object(whatsapp_handler, "get_memory", return_value=memory),
+            patch.object(whatsapp_handler, "send_whatsapp_message") as send,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "history-message",
+                "/history",
+            )
+
+        preview = send.call_args.args[2].splitlines()[1].split(" - ", 1)[1]
+        self.assertEqual(len(preview), whatsapp_handler.HISTORY_PREVIEW_LENGTH)
+        self.assertTrue(preview.endswith("..."))
+
+    def test_resume_command_switches_to_selected_conversation(self):
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "list_conversations",
+                return_value=[
+                    {
+                        "conversation_id": "conversation-1",
+                        "created_at": "2026-01-02T03:04:05+00:00",
+                    },
+                    {
+                        "conversation_id": "conversation-2",
+                        "created_at": "2026-01-03T03:04:05+00:00",
+                    },
+                ],
+            ),
+            patch.object(
+                whatsapp_handler,
+                "set_current_conversation",
+                return_value=True,
+            ) as set_current,
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+            patch.object(whatsapp_handler, "prepare_turn") as prepare,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "resume-message",
+                "/resume 2",
+            )
+
+        set_current.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            "conversation-2",
+        )
+        send.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            "Resumed conversation from 2026-01-03. "
+            "Send your next question to continue.",
+        )
+        prepare.assert_not_called()
+
+    def test_invalid_resume_selection_does_not_change_active_conversation(self):
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "list_conversations",
+                return_value=[{
+                    "conversation_id": "conversation-1",
+                    "created_at": "2026-01-02T03:04:05+00:00",
+                }],
+            ),
+            patch.object(
+                whatsapp_handler,
+                "set_current_conversation",
+            ) as set_current,
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "resume-message",
+                "/resume 2",
+            )
+
+        set_current.assert_not_called()
+        send.assert_called_once_with(
+            "phone-id",
+            "wa-id",
+            "That number isn't in your recent history. "
+            "Send /history to see the available conversations.",
+        )
+
     def test_clarification_sends_waiting_notice_then_question_without_rag(self):
         prepared = PreparedTurn(
             status="clarification",
