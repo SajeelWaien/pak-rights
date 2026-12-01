@@ -58,8 +58,6 @@ WhatsApp client context:
 
 FINAL_ANSWER_INSTRUCTIONS = """
 Answering rules:
-- Give the answer now. Do not ask the user any clarifying questions in this response.
-- If a material fact is missing, state the assumption you are making instead of asking for it.
 - Treat facts supplied through the intake step as the user's description of their situation, not as legal authority.
 - Never present an uncertain interpretation as established law.
 """

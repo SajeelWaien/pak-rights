@@ -12,13 +12,20 @@ from app import whatsapp_handler
 
 
 class WhatsAppClarificationTest(unittest.TestCase):
-    def test_clarification_sends_only_the_question_without_ack_or_rag(self):
+    def test_clarification_sends_waiting_notice_then_question_without_rag(self):
         prepared = PreparedTurn(
             status="clarification",
             original_question="My landlord keeps my deposit.",
             questions=("Which province is the property in?",),
             message="To give you a focused answer, I need one detail: ...",
         )
+
+        def fake_prepare(**kwargs):
+            self.assertEqual(
+                send.call_args.args[2],
+                whatsapp_handler.PROCESSING_MESSAGE,
+            )
+            return prepared
 
         with (
             patch.object(whatsapp_handler, "claim_message", return_value=True),
@@ -31,7 +38,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             patch.object(
                 whatsapp_handler,
                 "prepare_turn",
-                return_value=prepared,
+                side_effect=fake_prepare,
             ) as prepare,
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
             patch.object(whatsapp_handler, "ask_stream") as ask_stream,
@@ -47,11 +54,12 @@ class WhatsAppClarificationTest(unittest.TestCase):
                 "My landlord keeps my deposit.",
             )
 
-        send.assert_called_once_with(
-            "phone-id",
-            "wa-id",
-            prepared.message,
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(
+            send.call_args_list[0].args[2],
+            whatsapp_handler.PROCESSING_MESSAGE,
         )
+        send.assert_called_with("phone-id", "wa-id", prepared.message)
         ask_stream.assert_not_called()
         delete_state.assert_not_called()
         prepare.assert_called_once()
@@ -120,7 +128,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             )
 
         self.assertEqual(send.call_count, 2)
-        self.assertIn("checking the available", send.call_args_list[0].args[2])
+        self.assertIn("reviewing your question", send.call_args_list[0].args[2])
         final_message = send.call_args_list[1].args[2]
         self.assertIn("Here is the answer.", final_message)
         self.assertIn("Act.pdf", final_message)
@@ -279,6 +287,71 @@ class WhatsAppClarificationTest(unittest.TestCase):
         create_conversation.assert_called_once_with("phone-id", "wa-id")
         send.assert_called_once()
         prepare.assert_not_called()
+        ask_stream.assert_not_called()
+
+    def test_new_prefix_starts_fresh_conversation_and_processes_question(self):
+        prepared = PreparedTurn(
+            status="clarification",
+            original_question="My landlord keeps my deposit.",
+            questions=("Which province is the property in?",),
+            message="Which province is the property in?",
+        )
+        memory = object()
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="old-conversation",
+            ),
+            patch.object(
+                whatsapp_handler,
+                "create_new_conversation",
+                return_value="new-conversation",
+            ) as create_conversation,
+            patch.object(
+                whatsapp_handler,
+                "delete_clarification_state",
+            ) as delete_state,
+            patch.object(
+                whatsapp_handler,
+                "get_memory",
+                return_value=memory,
+            ) as get_memory,
+            patch.object(
+                whatsapp_handler,
+                "prepare_turn",
+                return_value=prepared,
+            ) as prepare,
+            patch.object(whatsapp_handler, "send_whatsapp_message") as send,
+            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "message-5",
+                "/new My landlord keeps my deposit.",
+            )
+
+        delete_state.assert_called_once_with("old-conversation")
+        create_conversation.assert_called_once_with("phone-id", "wa-id")
+        get_memory.assert_called_once_with("new-conversation")
+        prepare.assert_called_once()
+        self.assertEqual(
+            prepare.call_args.kwargs["conversation_id"],
+            "new-conversation",
+        )
+        self.assertEqual(
+            prepare.call_args.kwargs["message"],
+            "My landlord keeps my deposit.",
+        )
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(
+            send.call_args_list[0].args[2],
+            whatsapp_handler.PROCESSING_MESSAGE,
+        )
+        send.assert_called_with("phone-id", "wa-id", prepared.message)
         ask_stream.assert_not_called()
 
     def test_prepare_failure_falls_back_to_a_normal_answer(self):

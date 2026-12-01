@@ -124,6 +124,41 @@ class ClarificationFlowTest(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state.questions, tuple(prepared.questions))
 
+    def test_gate_prompt_prioritizes_material_case_specific_ambiguity(self):
+        llm = FakeLLM(
+            [
+                {
+                    "needs_clarification": False,
+                    "questions": [],
+                    "urgent": False,
+                }
+            ]
+        )
+
+        prepare_turn(
+            CONVERSATION_ID,
+            "My employer says I cannot leave my job. What should I do?",
+            "model",
+            memory=FakeMemory(),
+            store=self.store,
+            llm=llm,
+        )
+
+        prompt = " ".join(llm.prompts[0].split())
+        self.assertIn("Use a clarify-first default for case-specific questions", prompt)
+        self.assertIn(
+            "Answer directly only when the request is already specific enough",
+            prompt,
+        )
+        self.assertIn(
+            "even when a broad overview could be given without it",
+            prompt,
+        )
+        self.assertIn(
+            "when a missing fact is likely to make the answer meaningfully more specific, ask",
+            prompt,
+        )
+
     def test_pending_reply_is_always_answered_and_never_asks_again(self):
         questions = self._save_pending()
         memory = FakeMemory()

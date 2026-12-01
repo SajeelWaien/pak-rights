@@ -41,11 +41,16 @@ legal question discards the old pending state and may start its own round.
 
 ## When the model asks
 
-The default is to answer. Clarification is only justified when a missing fact
-would materially change the legal answer, the user can supply it in a sentence,
-and the answer would actually use it. The gate does not ask:
+For case-specific questions, the gate uses a clarify-first default. If a
+missing fact could make the answer more specific about rights, obligations,
+eligibility, amounts, options, applicable law, procedure, or next steps, it
+should ask the smallest useful question—even if a broad overview is possible.
+It answers directly when the request is already specific enough for a focused
+answer or explicitly asks for general information that does not depend on
+personal facts. The gate does not ask:
 
-- general law, definition, punishment, or procedure questions;
+- general law, definition, punishment, or procedure questions explicitly
+  asked without personal application;
 - for details that only add colour;
 - for facts already supplied;
 - for personal data such as CNIC/NIC, phone, email, address, names, account or
@@ -166,18 +171,20 @@ Both `/chat` and `/chat/stream` accept `/brief` as a leading modifier. A
 
 ## WhatsApp
 
-The same `prepare_turn` step runs before RAG. On a clarification turn the user
-receives one plain-text message with all questions. On the answer turn the
+The same `prepare_turn` step runs before RAG. The user first receives a brief
+waiting notice while intake runs. If clarification is needed, the assistant
+then sends one plain-text message with all questions. On the answer turn the
 assistant receives the original question and the user's reply as case context.
 
 - `/new` clears pending clarification state for the old conversation and starts
-  a new conversation ID.
+  a new conversation ID. It can be sent by itself or prefixed to the first
+  question (for example, `/new My landlord keeps my deposit?`).
 - `/brief <question>` enables brief mode. `/brief` without a question returns a
   short usage message.
 - `/answer`, "just answer", "I don't know", and "skip" produce a best-effort
   answer without another batch.
-- The "processing" acknowledgement is sent only when the assistant is about to
-  generate a full answer. A clarification question is sent directly.
+- The waiting notice is sent before intake, whether the assistant will ask a
+  clarification question or generate a full answer.
 - Responses are still split at 4,096 characters and a `Sources:` list is
   appended when retrieval returns documents.
 - Messages from one WhatsApp conversation are serialized with a process-local

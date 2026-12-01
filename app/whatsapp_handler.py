@@ -22,8 +22,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "paranine/gpt-oss-120b(high)"
 PROCESSING_MESSAGE = (
-    "I'm checking the available legal information. "
-    "I'll send the answer shortly."
+    "I'm reviewing your question so I can provide the most relevant guidance. "
+    "I'll respond shortly."
 )
 BRIEF_USAGE_MESSAGE = (
     "Use /brief followed by your question, for example:\n"
@@ -67,25 +67,30 @@ def process_whatsapp_message(
     # clarification round.  Use the WhatsApp identity, not the conversation ID,
     # so /new cannot race a message that already read the old conversation.
     with conversation_lock(lock_key):
-        # Handle a new conversation command
-        if question.strip().lower() == "/new":
-
-            conversation_id = get_or_create_conversation(
+        # /new may be sent alone or prefix the first question in a new chat.
+        parts = question.strip().split(maxsplit=1)
+        conversation_id = None
+        if parts and parts[0].lower() == "/new":
+            old_conversation_id = get_or_create_conversation(
                 phone_number_id,
                 wa_id
             )
 
-            delete_clarification_state(conversation_id)
-
-            create_new_conversation(phone_number_id, wa_id)
-
-            send_whatsapp_message(
+            delete_clarification_state(old_conversation_id)
+            conversation_id = create_new_conversation(
                 phone_number_id,
                 wa_id,
-                "Started a new legal discussion. How can I help?"
             )
 
-            return
+            question = parts[1] if len(parts) > 1 else ""
+
+            if not question:
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    "Started a new legal discussion. How can I help?"
+                )
+                return
 
         brief, question_text = extract_brief_modifier(question)
         if brief and not question_text:
@@ -96,12 +101,19 @@ def process_whatsapp_message(
             )
             return
 
-        conversation_id = get_or_create_conversation(
-            phone_number_id,
-            wa_id
-        )
+        if conversation_id is None:
+            conversation_id = get_or_create_conversation(
+                phone_number_id,
+                wa_id
+            )
 
         try:
+            send_whatsapp_message(
+                phone_number_id,
+                wa_id,
+                PROCESSING_MESSAGE
+            )
+
             memory = get_memory(conversation_id)
 
             try:
@@ -125,12 +137,6 @@ def process_whatsapp_message(
                     prepared.message or ""
                 )
                 return
-
-            send_whatsapp_message(
-                phone_number_id,
-                wa_id,
-                PROCESSING_MESSAGE
-            )
 
             answer_parts = []
             sources = []
