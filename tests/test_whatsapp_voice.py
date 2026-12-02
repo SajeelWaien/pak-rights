@@ -131,10 +131,24 @@ class WhatsAppVoiceTest(unittest.TestCase):
             patch.object(whatsapp_handler, "get_memory", return_value=object()),
             patch.object(
                 whatsapp_handler,
+                "has_pending_clarification",
+                return_value=False,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "classify_intent",
+                return_value="legal_query",
+            ),
+            patch.object(
+                whatsapp_handler,
                 "prepare_turn",
                 return_value=prepared,
             ) as prepare,
-            patch.object(whatsapp_handler, "ask_stream", side_effect=fake_stream),
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+                side_effect=fake_stream,
+            ),
             patch.object(whatsapp_handler, "delete_clarification_state"),
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
         ):

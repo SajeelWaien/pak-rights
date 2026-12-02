@@ -5,9 +5,10 @@ The public entry points are:
 * ``search_legal_docs`` – synchronous version used by the normal ``/chat`` endpoint.
 * ``search_legal_docs_stream`` – async generator used by ``/chat/stream``.
 
-Both functions first run ``classify_intent``. If the intent is anything other than
-``legal_query`` a canned answer is returned and **no vector‑store lookup** is
-performed.
+Both functions classify standalone messages before retrieval. When clarification
+context is present, the message is treated as a continuation of its legal query
+instead of being classified without that context. Non-legal standalone messages
+receive a canned answer and do not trigger a vector-store lookup.
 """
 
 from __future__ import annotations
@@ -41,10 +42,17 @@ def search_legal_docs(
     """Synchronous wrapper that respects intent routing.
 
     Parameters are passed straight through to ``ask_chat`` when a genuine legal
-    query is detected. For ``chitchat`` and ``out_of_scope`` a canned answer is
-    returned.
+    query is detected or clarification context is present. For ``chitchat`` and
+    ``out_of_scope`` standalone messages a canned answer is returned.
     """
-    intent = classify_intent(question, model_name=model_name)
+    if case_context or answer_guidance:
+        intent = "legal_query"
+    else:
+        intent = classify_intent(
+            question,
+            model_name=model_name,
+            memory=memory,
+        )
     if intent != "legal_query":
         return _canned_result(intent)  # type: ignore[return-value]
 
@@ -69,13 +77,22 @@ def search_legal_docs_stream(
     answer_guidance=None,
     brief: bool = False,
     whatsapp_format: bool = False,
+    intent: Literal["legal_query", "chitchat", "out_of_scope"] | None = None,
 ) -> Generator[dict, None, None]:
     """Streaming version that yields events compatible with the SSE endpoint.
 
     For non‑legal intents a single ``token`` event containing the canned answer
     is emitted followed by an empty ``sources`` event.
     """
-    intent = classify_intent(question, model_name=model_name)
+    if intent is None:
+        if case_context or answer_guidance:
+            intent = "legal_query"
+        else:
+            intent = classify_intent(
+                question,
+                model_name=model_name,
+                memory=memory,
+            )
     print(f"Intent classified as: {intent}", flush=True)
     if intent != "legal_query":
         # Emit token event

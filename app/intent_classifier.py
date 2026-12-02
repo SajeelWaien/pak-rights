@@ -8,12 +8,41 @@ function returns one of the literal strings ``legal_query``, ``chitchat`` or
 
 from __future__ import annotations
 
-from typing import Literal
+import logging
+import re
+from typing import Any, Literal
 
 from app.config import get_llm
 
 # Default model used throughout the system – the same one the RAG flow uses.
 DEFAULT_MODEL = "paranine/gpt-oss-120b(high)"
+logger = logging.getLogger(__name__)
+
+
+def _recent_conversation_context(memory: Any) -> str | None:
+    if memory is None:
+        return None
+
+    try:
+        messages = memory.get_all()
+    except Exception:
+        logger.exception("Could not read chat history for intent classification")
+        return None
+
+    lines = []
+    for message in messages[-6:]:
+        role = getattr(message, "role", None)
+        role_value = getattr(role, "value", str(role or "")).lower()
+        content = getattr(message, "content", None)
+        if (
+            role_value not in {"user", "assistant"}
+            or not isinstance(content, str)
+            or not content.strip()
+        ):
+            continue
+        lines.append(f"{role_value}: {content.strip()[:1200]}")
+
+    return "\n".join(lines) or None
 
 
 def _llm_text(llm: object, prompt: str) -> str:
@@ -32,11 +61,13 @@ def _llm_text(llm: object, prompt: str) -> str:
 def classify_intent(
     message: str,
     model_name: str = DEFAULT_MODEL,
+    memory: Any = None,
 ) -> Literal["legal_query", "chitchat", "out_of_scope"]:
     """Classify *message* into one of three intent buckets.
 
-    The classification is performed by a single‑turn LLM call. The prompt asks
-    the model to return **only** the category name.
+    When recent conversation history is available, the classifier uses it to
+    interpret short replies and follow-up questions. The model returns only the
+    category name.
 
     If the model's response cannot be parsed, the function falls back to
     ``"legal_query"`` – this preserves the original behaviour of always
@@ -49,13 +80,21 @@ def classify_intent(
     lowered = cleaned.lower()
     if not cleaned:
         return "legal_query"
+    conversation_context = _recent_conversation_context(memory)
 
-    # Heuristic: treat messages that look like greetings or small talk as chitchat.
-    chitchat_markers = [
-        "hi", "hello", "hey", "good morning", "good evening", "thanks", "thank you",
-        "bye", "good night", "how are you", "what's up", "nice to meet",
-    ]
-    if any(marker in lowered for marker in chitchat_markers):
+    # Keep obvious standalone greetings cheap, but do not discard context.
+    chitchat_messages = {
+        "hi", "hi there", "hello", "hello there", "hey", "hey there",
+        "good morning", "good evening", "thanks", "thank you", "bye",
+        "good night", "how are you", "what's up", "nice to meet",
+    }
+    normalized_message = " ".join(
+        re.sub(r"[^\w\s']", " ", lowered).split()
+    )
+    if (
+        conversation_context is None
+        and normalized_message in chitchat_messages
+    ):
         return "chitchat"
 
     # Heuristic: if the message contains a typical question word, treat it as a
@@ -63,13 +102,27 @@ def classify_intent(
     # injuries, disputes) that may not contain explicit legal terminology.
     # If needed, defer to the LLM for final confirmation.
     question_words = ["what", "how", "when", "where", "why", "which", "who"]
-    if any(q in lowered.split() for q in question_words):
-        # Likely a legal query – defer to the LLM for final confirmation.
-        prompt = (
-            "Classify the following user message into one of these categories: "
-            "legal_query, chitchat, out_of_scope. Return only the category name.\n"
-            f"Message: \"\"\"{cleaned}\"\"\""
-        )
+    words = set(re.findall(r"\b\w+\b", lowered))
+    if conversation_context or any(q in words for q in question_words):
+        if conversation_context:
+            prompt = (
+                "Classify the user's latest message into exactly one category: "
+                "legal_query, chitchat, or out_of_scope. Return only the "
+                "category name.\n"
+                "Use the recent conversation to interpret short replies and "
+                "follow-up questions. If the latest message answers a "
+                "clarification or continues a legal discussion, classify it as "
+                "legal_query. Treat it as chitchat or out_of_scope only when "
+                "the latest message is clearly unrelated to the legal matter.\n"
+                f"Recent conversation:\n{conversation_context}\n"
+                f"Latest user message: \"\"\"{cleaned}\"\"\""
+            )
+        else:
+            prompt = (
+                "Classify the following user message into one of these categories: "
+                "legal_query, chitchat, out_of_scope. Return only the category name.\n"
+                f"Message: \"\"\"{cleaned}\"\"\""
+            )
         llm = get_llm(model_name)
         try:
             raw = _llm_text(llm, prompt).strip().lower()

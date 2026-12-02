@@ -13,6 +13,22 @@ from app import whatsapp_handler
 
 
 class WhatsAppClarificationTest(unittest.TestCase):
+    def setUp(self):
+        self.pending_patch = patch.object(
+            whatsapp_handler,
+            "has_pending_clarification",
+            return_value=False,
+        )
+        self.classifier_patch = patch.object(
+            whatsapp_handler,
+            "classify_intent",
+            return_value="legal_query",
+        )
+        self.pending_patch.start()
+        self.classifier_patch.start()
+        self.addCleanup(self.pending_patch.stop)
+        self.addCleanup(self.classifier_patch.stop)
+
     def test_history_command_lists_recent_conversations_with_preview(self):
         memory = SimpleNamespace(
             get_all=lambda: [
@@ -211,7 +227,10 @@ class WhatsAppClarificationTest(unittest.TestCase):
                 side_effect=fake_prepare,
             ) as prepare,
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
-            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+            ) as ask_stream,
             patch.object(
                 whatsapp_handler,
                 "delete_clarification_state",
@@ -281,7 +300,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             ),
             patch.object(
                 whatsapp_handler,
-                "ask_stream",
+                "search_legal_docs_stream",
                 side_effect=fake_stream,
             ),
             patch.object(
@@ -341,7 +360,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             ) as prepare,
             patch.object(
                 whatsapp_handler,
-                "ask_stream",
+                "search_legal_docs_stream",
                 side_effect=fake_stream,
             ),
             patch.object(whatsapp_handler, "send_whatsapp_message"),
@@ -368,7 +387,10 @@ class WhatsAppClarificationTest(unittest.TestCase):
                 "get_or_create_conversation",
             ) as get_conversation,
             patch.object(whatsapp_handler, "prepare_turn") as prepare,
-            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+            ) as ask_stream,
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
         ):
             whatsapp_handler.process_whatsapp_message(
@@ -416,7 +438,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             ),
             patch.object(
                 whatsapp_handler,
-                "ask_stream",
+                "search_legal_docs_stream",
                 side_effect=fake_stream,
             ),
             patch.object(whatsapp_handler, "send_whatsapp_message"),
@@ -428,6 +450,64 @@ class WhatsAppClarificationTest(unittest.TestCase):
                 "message-brief-reply",
                 "Punjab and there was no agreement.",
             )
+
+    def test_pending_clarification_reply_bypasses_intent_classifier(self):
+        prepared = PreparedTurn(
+            status="answer",
+            original_question="I had an accident, what are my rights?",
+            case_context="Original question: I had an accident.",
+            answer_guidance="Answer using the clarification reply.",
+        )
+
+        def fake_stream(**kwargs):
+            self.assertEqual(kwargs["question"], "yes it was")
+            self.assertEqual(kwargs["case_context"], prepared.case_context)
+            self.assertEqual(kwargs["intent"], "legal_query")
+            yield {"type": "token", "text": "Here is your legal answer."}
+            yield {"type": "sources", "sources": []}
+
+        with (
+            patch.object(whatsapp_handler, "claim_message", return_value=True),
+            patch.object(
+                whatsapp_handler,
+                "get_or_create_conversation",
+                return_value="wa-clarification",
+            ),
+            patch.object(
+                whatsapp_handler,
+                "has_pending_clarification",
+                return_value=True,
+            ),
+            patch.object(whatsapp_handler, "classify_intent") as classify,
+            patch.object(whatsapp_handler, "get_memory", return_value=object()),
+            patch.object(
+                whatsapp_handler,
+                "prepare_turn",
+                return_value=prepared,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+                side_effect=fake_stream,
+            ),
+            patch.object(
+                whatsapp_handler,
+                "send_whatsapp_message",
+            ) as send,
+            patch.object(whatsapp_handler, "delete_clarification_state"),
+        ):
+            whatsapp_handler.process_whatsapp_message(
+                "phone-id",
+                "wa-id",
+                "clarification-reply",
+                "yes it was",
+            )
+
+        classify.assert_not_called()
+        self.assertIn(
+            "Here is your legal answer.",
+            send.call_args_list[-1].args[2],
+        )
 
     def test_new_command_clears_pending_state_for_old_conversation(self):
         with (
@@ -448,7 +528,10 @@ class WhatsAppClarificationTest(unittest.TestCase):
             ) as delete_state,
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
             patch.object(whatsapp_handler, "prepare_turn") as prepare,
-            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+            ) as ask_stream,
         ):
             whatsapp_handler.process_whatsapp_message(
                 "phone-id",
@@ -500,7 +583,10 @@ class WhatsAppClarificationTest(unittest.TestCase):
                 return_value=prepared,
             ) as prepare,
             patch.object(whatsapp_handler, "send_whatsapp_message") as send,
-            patch.object(whatsapp_handler, "ask_stream") as ask_stream,
+            patch.object(
+                whatsapp_handler,
+                "search_legal_docs_stream",
+            ) as ask_stream,
         ):
             whatsapp_handler.process_whatsapp_message(
                 "phone-id",
@@ -551,7 +637,7 @@ class WhatsAppClarificationTest(unittest.TestCase):
             ),
             patch.object(
                 whatsapp_handler,
-                "ask_stream",
+                "search_legal_docs_stream",
                 side_effect=fake_stream,
             ),
             patch.object(

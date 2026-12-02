@@ -40,7 +40,7 @@ class ChatApiTest(unittest.TestCase):
         with (
             patch.object(main, "get_memory", return_value=object()),
             patch.object(main, "prepare_turn", return_value=prepared) as prepare,
-            patch.object(main, "ask_chat") as ask_chat,
+            patch.object(main, "search_legal_docs") as ask_chat,
         ):
             response = self.client.post(
                 "/chat",
@@ -89,7 +89,7 @@ class ChatApiTest(unittest.TestCase):
             patch.object(main, "prepare_turn", return_value=prepared),
             patch.object(
                 main,
-                "ask_chat",
+                "search_legal_docs",
                 return_value=rag_result,
             ) as ask_chat,
             patch.object(main, "delete_clarification_state") as delete_state,
@@ -137,7 +137,7 @@ class ChatApiTest(unittest.TestCase):
             patch.object(main, "prepare_turn", return_value=prepared),
             patch.object(
                 main,
-                "ask_chat",
+                "search_legal_docs",
                 return_value={"answer": "Answer.", "sources": []},
             ),
             patch.object(main, "delete_clarification_state"),
@@ -152,6 +152,29 @@ class ChatApiTest(unittest.TestCase):
         self.assertTrue(body["conversation_id"])
         self.assertEqual(body["status"], "answer")
 
+    def test_accepts_single_character_question(self):
+        prepared = PreparedTurn(
+            status="answer",
+            original_question="?",
+        )
+
+        with (
+            patch.object(main, "get_memory", return_value=object()),
+            patch.object(main, "prepare_turn", return_value=prepared),
+            patch.object(
+                main,
+                "search_legal_docs",
+                return_value={"answer": "Please clarify your question.", "sources": []},
+            ),
+            patch.object(main, "delete_clarification_state"),
+        ):
+            response = self.client.post(
+                "/chat",
+                json={"question": "?"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+
     def test_failed_answer_does_not_clear_pending_state(self):
         prepared = PreparedTurn(
             status="answer",
@@ -164,7 +187,7 @@ class ChatApiTest(unittest.TestCase):
             patch.object(main, "prepare_turn", return_value=prepared),
             patch.object(
                 main,
-                "ask_chat",
+                "search_legal_docs",
                 side_effect=RuntimeError("RAG failed"),
             ),
             patch.object(main, "delete_clarification_state") as delete_state,
@@ -196,7 +219,10 @@ class ChatApiTest(unittest.TestCase):
         with (
             patch.object(main, "get_memory", return_value=object()),
             patch.object(main, "prepare_turn", return_value=prepared),
-            patch.object(main, "ask_stream") as ask_stream,
+            patch.object(
+                main,
+                "search_legal_docs_stream",
+            ) as ask_stream,
         ):
             response = self.client.post(
                 "/chat/stream",
@@ -244,7 +270,11 @@ class ChatApiTest(unittest.TestCase):
         with (
             patch.object(main, "get_memory", return_value=object()),
             patch.object(main, "prepare_turn", return_value=prepared),
-            patch.object(main, "ask_stream", side_effect=fake_stream),
+            patch.object(
+                main,
+                "search_legal_docs_stream",
+                side_effect=fake_stream,
+            ),
             patch.object(main, "delete_clarification_state") as delete_state,
         ):
             response = self.client.post(
@@ -280,7 +310,7 @@ class ChatApiTest(unittest.TestCase):
             ) as prepare,
             patch.object(
                 main,
-                "ask_chat",
+                "search_legal_docs",
                 return_value={"answer": "Brief answer.", "sources": []},
             ) as ask_chat,
             patch.object(main, "delete_clarification_state"),
@@ -309,7 +339,7 @@ class ChatApiTest(unittest.TestCase):
     def test_brief_without_a_question_returns_bad_request(self):
         with (
             patch.object(main, "prepare_turn") as prepare,
-            patch.object(main, "ask_chat") as ask_chat,
+            patch.object(main, "search_legal_docs") as ask_chat,
         ):
             response = self.client.post(
                 "/chat",
@@ -324,7 +354,10 @@ class ChatApiTest(unittest.TestCase):
     def test_streaming_brief_without_a_question_returns_bad_request(self):
         with (
             patch.object(main, "prepare_turn") as prepare,
-            patch.object(main, "ask_stream") as ask_stream,
+            patch.object(
+                main,
+                "search_legal_docs_stream",
+            ) as ask_stream,
         ):
             response = self.client.post(
                 "/chat/stream",
@@ -352,7 +385,11 @@ class ChatApiTest(unittest.TestCase):
         with (
             patch.object(main, "get_memory", return_value=object()),
             patch.object(main, "prepare_turn", return_value=prepared) as prepare,
-            patch.object(main, "ask_stream", side_effect=fake_stream),
+            patch.object(
+                main,
+                "search_legal_docs_stream",
+                side_effect=fake_stream,
+            ),
             patch.object(main, "delete_clarification_state"),
         ):
             response = self.client.post(

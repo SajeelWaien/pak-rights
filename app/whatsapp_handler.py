@@ -6,6 +6,7 @@ from app.clarification import (
     conversation_lock,
     delete_clarification_state,
     extract_brief_modifier,
+    has_pending_clarification,
     prepare_turn,
 )
 from app.memory import get_memory
@@ -307,23 +308,50 @@ def process_whatsapp_message(
             )
             return
 
-        # Run intent classification before any clarification logic.
-        intent = classify_intent(question_text, model_name=DEFAULT_MODEL)
-        if intent != "legal_query":
-            # Non‑legal intent – send canned reply and skip the rest of the pipeline.
-            from app.search_legal_docs import CANNED_RESPONSES
-            send_whatsapp_message(
-                phone_number_id,
-                wa_id,
-                CANNED_RESPONSES[intent]
-            )
-            return
-
         if conversation_id is None:
             conversation_id = get_or_create_conversation(
                 phone_number_id,
                 wa_id
             )
+
+        answer_command = question_text.lower() in {"/answer", "/justanswer"}
+        try:
+            pending_clarification = has_pending_clarification(conversation_id)
+        except (sqlite3.Error, OSError):
+            logger.exception(
+                "Could not check pending WhatsApp clarification state"
+            )
+            pending_clarification = True
+
+        defer_intent_classification = (
+            pending_clarification or answer_command
+        )
+        try:
+            memory = get_memory(conversation_id)
+        except Exception:
+            logger.exception("Could not load WhatsApp conversation memory")
+            send_whatsapp_message(
+                phone_number_id,
+                wa_id,
+                "Sorry, I couldn't process your question. Please try again.",
+            )
+            return
+
+        intent = None
+        if not defer_intent_classification:
+            intent = classify_intent(
+                question_text,
+                model_name=DEFAULT_MODEL,
+                memory=memory,
+            )
+            if intent != "legal_query":
+                from app.search_legal_docs import CANNED_RESPONSES
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    CANNED_RESPONSES[intent]
+                )
+                return
 
         try:
             send_whatsapp_message(
@@ -331,8 +359,6 @@ def process_whatsapp_message(
                 wa_id,
                 PROCESSING_MESSAGE
             )
-
-            memory = get_memory(conversation_id)
 
             try:
                 prepared = prepare_turn(
@@ -356,6 +382,33 @@ def process_whatsapp_message(
                 )
                 return
 
+            if intent is None:
+                if (
+                    prepared is not None
+                    and (
+                        prepared.case_context
+                        or prepared.answer_guidance
+                    )
+                ) or (
+                    prepared is None and defer_intent_classification
+                ):
+                    intent = "legal_query"
+                else:
+                    intent = classify_intent(
+                        question_text,
+                        model_name=DEFAULT_MODEL,
+                        memory=memory,
+                    )
+
+                if intent != "legal_query":
+                    from app.search_legal_docs import CANNED_RESPONSES
+                    send_whatsapp_message(
+                        phone_number_id,
+                        wa_id,
+                        CANNED_RESPONSES[intent]
+                    )
+                    return
+
             answer_parts = []
             sources = []
 
@@ -374,6 +427,7 @@ def process_whatsapp_message(
                 brief=(
                     prepared.brief if prepared is not None else brief
                 ),
+                intent=intent,
             ):
 
                 if event.get("type") == "token":

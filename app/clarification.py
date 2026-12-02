@@ -349,6 +349,13 @@ def get_clarification_store() -> ClarificationStore:
         return _STORE
 
 
+def has_pending_clarification(
+    conversation_id: str,
+    store: ClarificationStore | None = None,
+) -> bool:
+    return (store or get_clarification_store()).get(conversation_id) is not None
+
+
 @contextmanager
 def conversation_lock(conversation_id: str):
     """Serialize turns for one conversation inside this process.

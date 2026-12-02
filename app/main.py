@@ -42,7 +42,6 @@ ChatModel = Literal[
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
     question: str = Field(
-        min_length=3,
         max_length=5000
     )
 
