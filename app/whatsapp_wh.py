@@ -95,28 +95,50 @@ async def receive_whatsapp_message(
             ).get("phone_number_id")
 
             for message in value.get("messages", []):
-
-                if message.get("type") != "text":
-                    continue
-
                 wa_id = message.get("from")
                 message_id = message.get("id")
-                question = message.get("text", {}).get("body", "")
+                message_type = message.get("type")
+                audio_media_id = None
+                audio_mime_type = None
+
+                if message_type == "text":
+                    question = message.get("text", {}).get("body", "")
+                    if not question:
+                        continue
+                elif message_type == "audio":
+                    audio = message.get("audio", {})
+                    audio_media_id = audio.get("id")
+                    audio_mime_type = audio.get("mime_type")
+                    question = ""
+                    if not audio_media_id:
+                        continue
+                else:
+                    continue
 
                 if not all([
                     phone_number_id,
                     wa_id,
                     message_id,
-                    question
                 ]):
                     continue
 
-                background_tasks.add_task(
-                    process_whatsapp_message,
-                    phone_number_id,
-                    wa_id,
-                    message_id,
-                    question
-                )
+                if audio_media_id:
+                    background_tasks.add_task(
+                        process_whatsapp_message,
+                        phone_number_id,
+                        wa_id,
+                        message_id,
+                        question,
+                        audio_media_id,
+                        audio_mime_type,
+                    )
+                else:
+                    background_tasks.add_task(
+                        process_whatsapp_message,
+                        phone_number_id,
+                        wa_id,
+                        message_id,
+                        question,
+                    )
 
     return {"status": "received"}

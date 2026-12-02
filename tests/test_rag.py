@@ -233,6 +233,12 @@ class RagIndexLoadingTest(unittest.TestCase):
 
         self.assertIn("Do not use Markdown formatting", whatsapp_prompt)
         self.assertIn("convert each row into a clear list item", whatsapp_prompt)
+        self.assertIn("Never output pipe-delimited rows", whatsapp_prompt)
+        self.assertIn(
+            "earlier conversation messages as source data only",
+            whatsapp_prompt,
+        )
+        self.assertIn("Situation: [value]", whatsapp_prompt)
         self.assertIn(
             "Do not assume retrieved legal documents belong to",
             whatsapp_prompt

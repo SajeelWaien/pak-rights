@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 
 from app.clarification import (
     conversation_lock,
@@ -9,14 +10,25 @@ from app.clarification import (
 from app.memory import get_memory
 from app.rag import ask_stream
 
-from app.whatsapp import send_whatsapp_message
+from app.transcription import (
+    AudioInputError,
+    TranscriptionServiceError,
+    transcribe_audio,
+)
+from app.whatsapp import (
+    WhatsAppMediaError,
+    download_whatsapp_media,
+    send_whatsapp_message,
+)
 
 from app.whatsapp_store import (
     claim_message,
+    get_whatsapp_language,
     get_or_create_conversation,
     create_new_conversation,
     list_conversations,
     set_current_conversation,
+    set_whatsapp_language,
 )
 
 
@@ -36,6 +48,9 @@ HISTORY_PREVIEW_LENGTH = 120
 HISTORY_USAGE_MESSAGE = "Use /history to see your recent conversations."
 RESUME_USAGE_MESSAGE = (
     "Use /resume followed by a number from your /history list."
+)
+LANGUAGE_USAGE_MESSAGE = (
+    "Use /language ur for Urdu voice messages or /language en for English."
 )
 
 
@@ -90,7 +105,9 @@ def process_whatsapp_message(
     phone_number_id: str,
     wa_id: str,
     message_id: str,
-    question: str
+    question: str = "",
+    audio_media_id: str | None = None,
+    audio_mime_type: str | None = None,
 ):
 
     # Prevent duplicate processing
@@ -104,8 +121,74 @@ def process_whatsapp_message(
     # clarification round.  Use the WhatsApp identity, not the conversation ID,
     # so /new cannot race a message that already read the old conversation.
     with conversation_lock(lock_key):
+        if audio_media_id:
+            try:
+                audio, downloaded_mime_type = download_whatsapp_media(
+                    audio_media_id
+                )
+                mime_type = (
+                    downloaded_mime_type
+                    if downloaded_mime_type
+                    and downloaded_mime_type.lower().startswith("audio/")
+                    else audio_mime_type or downloaded_mime_type
+                )
+                language = get_whatsapp_language(phone_number_id, wa_id)
+                question = transcribe_audio(audio, mime_type, language)
+            except (
+                AudioInputError,
+                TranscriptionServiceError,
+                WhatsAppMediaError,
+                sqlite3.Error,
+            ):
+                logger.exception("Could not transcribe WhatsApp voice message")
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    "Sorry, I couldn't transcribe that voice message. "
+                    "Please try again or send your question as text.",
+                )
+                return
+
+            if not question.strip():
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    "I couldn't hear speech in that voice message. "
+                    "Please try again or send your question as text.",
+                )
+                return
+
         parts = question.strip().split(maxsplit=1)
         command = parts[0].lower() if parts else ""
+
+        if command == "/language":
+            language = parts[1].lower() if len(parts) == 2 else ""
+            if language not in {"ur", "en"}:
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    LANGUAGE_USAGE_MESSAGE,
+                )
+                return
+
+            try:
+                set_whatsapp_language(phone_number_id, wa_id, language)
+            except sqlite3.Error:
+                logger.exception("Could not save WhatsApp language preference")
+                send_whatsapp_message(
+                    phone_number_id,
+                    wa_id,
+                    "Sorry, I couldn't update your voice language. "
+                    "Please try again.",
+                )
+                return
+            label = "Urdu" if language == "ur" else "English"
+            send_whatsapp_message(
+                phone_number_id,
+                wa_id,
+                f"Voice transcription language set to {label}.",
+            )
+            return
 
         if command == "/history":
             if len(parts) != 1:

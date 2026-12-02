@@ -3,9 +3,12 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 DB_PATH = Path("./storage/whatsapp.sqlite3")
+WhatsAppLanguage = Literal["en", "ur"]
+DEFAULT_WHATSAPP_LANGUAGE: WhatsAppLanguage = "ur"
 
 
 def init_whatsapp_db():
@@ -52,6 +55,52 @@ def init_whatsapp_db():
                 message_id TEXT PRIMARY KEY
             )
         """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS whatsapp_preferences (
+                phone_number_id TEXT NOT NULL,
+                wa_id TEXT NOT NULL,
+                transcription_language TEXT NOT NULL
+                    CHECK (transcription_language IN ('en', 'ur')),
+                PRIMARY KEY (phone_number_id, wa_id)
+            )
+        """)
+
+
+def get_whatsapp_language(phone_number_id: str, wa_id: str) -> WhatsAppLanguage:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        row = conn.execute(
+            """
+            SELECT transcription_language
+            FROM whatsapp_preferences
+            WHERE phone_number_id = ? AND wa_id = ?
+            """,
+            (phone_number_id, wa_id),
+        ).fetchone()
+
+    return row[0] if row else DEFAULT_WHATSAPP_LANGUAGE
+
+
+def set_whatsapp_language(
+    phone_number_id: str,
+    wa_id: str,
+    language: WhatsAppLanguage,
+) -> None:
+    if language not in {"en", "ur"}:
+        raise ValueError("WhatsApp language must be 'en' or 'ur'.")
+
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
+        conn.execute(
+            """
+            INSERT INTO whatsapp_preferences
+            (phone_number_id, wa_id, transcription_language)
+            VALUES (?, ?, ?)
+            ON CONFLICT(phone_number_id, wa_id)
+            DO UPDATE SET
+                transcription_language = excluded.transcription_language
+            """,
+            (phone_number_id, wa_id, language),
+        )
 
 
 def get_or_create_conversation(phone_number_id, wa_id):

@@ -123,6 +123,45 @@ class WhatsAppStoreTest(unittest.TestCase):
             ["legacy-current"],
         )
 
+    def test_whatsapp_language_defaults_to_urdu_and_is_scoped_per_sender(self):
+        whatsapp_store.init_whatsapp_db()
+
+        self.assertEqual(
+            whatsapp_store.get_whatsapp_language("phone-1", "user-1"),
+            "ur",
+        )
+        self.assertEqual(
+            whatsapp_store.get_whatsapp_language("phone-1", "user-2"),
+            "ur",
+        )
+
+        whatsapp_store.set_whatsapp_language("phone-1", "user-1", "en")
+
+        self.assertEqual(
+            whatsapp_store.get_whatsapp_language("phone-1", "user-1"),
+            "en",
+        )
+        self.assertEqual(
+            whatsapp_store.get_whatsapp_language("phone-1", "user-2"),
+            "ur",
+        )
+
+    def test_whatsapp_language_can_be_changed_and_rejects_invalid_values(self):
+        whatsapp_store.init_whatsapp_db()
+        whatsapp_store.set_whatsapp_language("phone-1", "user-1", "en")
+        whatsapp_store.set_whatsapp_language("phone-1", "user-1", "ur")
+
+        self.assertEqual(
+            whatsapp_store.get_whatsapp_language("phone-1", "user-1"),
+            "ur",
+        )
+        with self.assertRaises(ValueError):
+            whatsapp_store.set_whatsapp_language(
+                "phone-1",
+                "user-1",
+                "auto",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

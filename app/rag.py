@@ -80,7 +80,13 @@ Standalone question:
 WHATSAPP_SYSTEM_INSTRUCTIONS = """
 WhatsApp response formatting:
 - Use plain text. Do not use Markdown formatting, tables, headings, code fences, or Markdown links.
-- If information is tabular, convert each row into a clear list item with labels for its values.
+- Never output pipe-delimited rows or separator lines such as |---|---|.
+- Treat tables in retrieved text, the user's message, or earlier conversation messages as source data only; do not copy their layout.
+- If information is tabular, convert each row into a clear list item with labels for its values. For example, turn a row with Situation, Legal source, Who pays, and Possible claim into:
+  - Situation: [value]
+    Legal source: [value]
+    Who pays: [value]
+    Possible claim: [value]
 - Use short paragraphs or simple numbered or bulleted lists when they make the answer easier to read.
 - Preserve relevant details, relationships, legal qualifications, and citations.
 - Keep source names and page references as readable plain text.

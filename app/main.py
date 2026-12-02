@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -19,6 +19,13 @@ from app.clarification import (
 )
 from app.memory import get_memory
 from app.rag import ask_chat, ask_stream, initialize_index, is_index_ready
+from app.transcription import (
+    AudioInputError,
+    MAX_AUDIO_BYTES,
+    TranscriptionLanguage,
+    TranscriptionServiceError,
+    transcribe_audio,
+)
 from app.whatsapp_wh import router as whatsapp_router
 
 
@@ -57,6 +64,10 @@ class ChatResponse(BaseModel):
     conversation_id: str
 
 
+class TranscriptionResponse(BaseModel):
+    text: str
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     initialize_index()
@@ -85,6 +96,36 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"]
 )
+
+
+@app.post("/transcribe", response_model=TranscriptionResponse)
+async def transcribe_voice(
+    file: UploadFile = File(...),
+    language: TranscriptionLanguage = Form(...),
+):
+    try:
+        audio = await file.read(MAX_AUDIO_BYTES + 1)
+    finally:
+        await file.close()
+
+    try:
+        transcript = transcribe_audio(audio, file.content_type, language)
+    except AudioInputError as error:
+        raise HTTPException(status_code=415, detail=str(error)) from error
+    except TranscriptionServiceError as error:
+        logger.exception("Audio transcription failed")
+        raise HTTPException(
+            status_code=502,
+            detail="Audio transcription failed. Please try again.",
+        ) from error
+
+    if not transcript:
+        raise HTTPException(
+            status_code=422,
+            detail="No speech was recognized in the audio.",
+        )
+
+    return TranscriptionResponse(text=transcript)
 
 
 @app.get("/health")
