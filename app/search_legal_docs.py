@@ -19,8 +19,8 @@ from app.rag import ask_chat, ask_stream
 
 # Simple canned replies for non‑legal intents.
 CANNED_RESPONSES = {
-    "chitchat": "I'm here to help with legal questions about Pakistani law. How can I assist you?",
-    "out_of_scope": "I can only provide information on Pakistani law. Please ask a legal question.",
+    "chitchat": "I'm here to help you know your rights according to Pakistani law. How can I assist you?",
+    "out_of_scope": "I can only help with questions about your legal rights. Please ask a question regarding your rights.",
 }
 
 
