@@ -128,7 +128,7 @@ class RagIndexLoadingTest(unittest.TestCase):
         self.assertEqual(result["answer"], "The legal answer.")
         self.assertEqual(
             result["sources"],
-            [{"file": "Act.pdf", "page": 3, "score": 0.91}],
+            [{"file": "Act", "page": 3, "score": 0.91}],
         )
         engine.chat.assert_called_once_with("Question?")
         create_engine.assert_called_once()

@@ -1,5 +1,6 @@
 import logging
 import sqlite3
+from pathlib import Path
 
 from app.clarification import (
     conversation_lock,
@@ -64,8 +65,9 @@ def _append_sources(answer: str, sources: list[dict]) -> str:
 
     source_lines = []
     for source in sources:
+        file_name = source.get("file") or "Legal document"
         source_lines.append(
-            f"• {source.get('file', 'Legal document')} "
+            f"• {Path(file_name).stem} "
             f"(Page {source.get('page', 'N/A')})"
         )
 

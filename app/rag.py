@@ -285,9 +285,12 @@ def _extract_sources(response):
     for item in getattr(response, "source_nodes", None) or []:
 
         metadata = item.node.metadata
+        file_name = metadata.get("file_name")
+        if file_name:
+            file_name = Path(file_name).stem
 
         sources.append({
-            "file": metadata.get("file_name"),
+            "file": file_name,
             "page": metadata.get("page"),
             "score": item.score
         })

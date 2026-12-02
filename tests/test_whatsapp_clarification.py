@@ -254,7 +254,10 @@ class WhatsAppClarificationTest(unittest.TestCase):
             yield {"type": "token", "text": "the answer."}
             yield {
                 "type": "sources",
-                "sources": [{"file": "Act.pdf", "page": 4}],
+                "sources": [
+                    {"file": "Act.pdf", "page": 4},
+                    {"file": "Rules.PDF", "page": 7},
+                ],
             }
 
         memory = object()
@@ -301,7 +304,9 @@ class WhatsAppClarificationTest(unittest.TestCase):
         self.assertIn("reviewing your question", send.call_args_list[0].args[2])
         final_message = send.call_args_list[1].args[2]
         self.assertIn("Here is the answer.", final_message)
-        self.assertIn("Act.pdf", final_message)
+        self.assertIn("• Act (Page 4)", final_message)
+        self.assertIn("• Rules (Page 7)", final_message)
+        self.assertNotIn(".pdf", final_message.lower())
         self.assertIn("Page 4", final_message)
         delete_state.assert_called_once_with("wa-conversation-2")
 
