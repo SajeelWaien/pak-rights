@@ -18,7 +18,8 @@ from app.clarification import (
     prepare_turn,
 )
 from app.memory import get_memory
-from app.rag import ask_chat, ask_stream, initialize_index, is_index_ready
+from app.rag import initialize_index, is_index_ready
+from app.search_legal_docs import search_legal_docs, search_legal_docs_stream
 from app.transcription import (
     AudioInputError,
     MAX_AUDIO_BYTES,
@@ -175,7 +176,7 @@ def chat(request: ChatRequest):
                     conversation_id=conversation_id,
                 )
 
-            result = ask_chat(
+            result = search_legal_docs(
                 conversation_id=conversation_id,
                 question=question,
                 model_name=request.model,
@@ -266,7 +267,7 @@ def chat_stream(request: ChatRequest):
                         "\n\n"
                     )
                 else:
-                    for event in ask_stream(
+                    for event in search_legal_docs_stream(
                         conversation_id=conversation_id,
                         question=question,
                         model_name=request.model,

@@ -9,7 +9,8 @@ from app.clarification import (
     prepare_turn,
 )
 from app.memory import get_memory
-from app.rag import ask_stream
+from app.search_legal_docs import search_legal_docs_stream
+from app.intent_classifier import classify_intent
 
 from app.transcription import (
     AudioInputError,
@@ -306,6 +307,18 @@ def process_whatsapp_message(
             )
             return
 
+        # Run intent classification before any clarification logic.
+        intent = classify_intent(question_text, model_name=DEFAULT_MODEL)
+        if intent != "legal_query":
+            # Non‑legal intent – send canned reply and skip the rest of the pipeline.
+            from app.search_legal_docs import CANNED_RESPONSES
+            send_whatsapp_message(
+                phone_number_id,
+                wa_id,
+                CANNED_RESPONSES[intent]
+            )
+            return
+
         if conversation_id is None:
             conversation_id = get_or_create_conversation(
                 phone_number_id,
@@ -346,7 +359,7 @@ def process_whatsapp_message(
             answer_parts = []
             sources = []
 
-            for event in ask_stream(
+            for event in search_legal_docs_stream(
                 question=question_text,
                 model_name=DEFAULT_MODEL,
                 conversation_id=conversation_id,
